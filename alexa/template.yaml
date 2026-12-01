@@ -11,6 +11,13 @@ Parameters:
     Type: String
     Default: Europe/London
     Description: IANA timezone string for spoken times (e.g., America/New_York, Australia/Sydney)
+  AlexaSkillId:
+    Type: String
+    Default: ""
+    Description: Your skill ID from the Alexa Developer Console (amzn1.ask.skill...). When set, only that skill can call the function.
+
+Conditions:
+  HasSkillId: !Not [!Equals [!Ref AlexaSkillId, ""]]
 
 Globals:
   Function:
@@ -30,9 +37,12 @@ Resources:
         Variables:
           NESTLING_API_TOKEN: !Ref NestlingApiToken
           TIMEZONE: !Ref Timezone
+          ALEXA_SKILL_ID: !If [HasSkillId, !Ref AlexaSkillId, !Ref "AWS::NoValue"]
       Events:
         AlexaSkill:
           Type: AlexaSkill
+          Properties:
+            SkillId: !If [HasSkillId, !Ref AlexaSkillId, !Ref "AWS::NoValue"]
 
 Outputs:
   FunctionArn:

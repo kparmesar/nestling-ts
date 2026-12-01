@@ -183,4 +183,35 @@ describe("parseUserDateTime", () => {
     const input = `2026-05-07 ${"x".repeat(50_000)}`;
     expect(() => parseUserDateTime(input)).toThrow("Cannot parse time");
   });
+
+  test("uses the right offset on clock-change days", () => {
+    const at = (value: string, timezone: string) => parseUserDateTime(value, { timezone });
+    // New York springs forward at 2am on 8 March 2026 (07:00 UTC)
+    expect(at("2026-03-08 1:30am", "America/New_York")).toBe("2026-03-08T06:30:00.000Z");
+    expect(at("2026-03-08 3:30am", "America/New_York")).toBe("2026-03-08T07:30:00.000Z");
+    // and falls back at 2am on 1 November 2026 (06:00 UTC)
+    expect(at("2026-11-01 12:30am", "America/New_York")).toBe("2026-11-01T04:30:00.000Z");
+    expect(at("2026-11-01 3am", "America/New_York")).toBe("2026-11-01T08:00:00.000Z");
+    // Sydney springs forward at 2am on 4 October 2026 (16:00 UTC the day before)
+    expect(at("2026-10-04 8am", "Australia/Sydney")).toBe("2026-10-03T21:00:00.000Z");
+    expect(at("2026-10-04 1am", "Australia/Sydney")).toBe("2026-10-03T15:00:00.000Z");
+  });
+
+  test("rejects dates that do not exist in every format", () => {
+    for (const date of ["2026-02-30", "2026-02-31", "2026-04-31", "2026-02-29", "2026-13-01"]) {
+      for (const value of [`${date}T10:00:00Z`, `${date}T10:00:00+10:00`, `${date}T10:00`, `${date} 8pm`]) {
+        expect(() => parseUserDateTime(value)).toThrow("Invalid date");
+        expect(() => parseUserDateTime(value, { timezone: "Europe/London", isoInTimezone: true })).toThrow("Invalid date");
+      }
+    }
+    expect(parseUserDateTime("2028-02-29T10:00:00Z")).toBe("2028-02-29T10:00:00.000Z");
+  });
+
+  test("with isoInTimezone, rejects clock times that do not exist", () => {
+    const opts = { timezone: "Europe/London", isoInTimezone: true };
+    for (const time of ["25:00", "24:01", "10:60", "10:00:60"]) {
+      expect(() => parseUserDateTime(`2026-01-07T${time}`, opts)).toThrow("Invalid ISO");
+    }
+    expect(parseUserDateTime("2026-01-07T24:00", opts)).toBe("2026-01-08T00:00:00.000Z");
+  });
 });

@@ -21,7 +21,7 @@ import {
   ErrorHandler,
 } from "./handlers.js";
 
-const skill = SkillBuilders.custom()
+const builder = SkillBuilders.custom()
   .addRequestHandlers(
     LaunchHandler,
     // Sleep
@@ -48,7 +48,12 @@ const skill = SkillBuilders.custom()
     FallbackHandler,
     SessionEndedHandler,
   )
-  .addErrorHandlers(ErrorHandler)
-  .create();
+  .addErrorHandlers(ErrorHandler);
+
+// Reject requests from any other skill
+const skillId = process.env.ALEXA_SKILL_ID;
+if (skillId) builder.withSkillId(skillId);
+
+const skill = builder.create();
 
 export const handler = skill.invoke.bind(skill);

@@ -455,3 +455,35 @@ describe("describeDaySummary", () => {
     expect(describeDaySummary(summary({}))).not.toContain(":;");
   });
 });
+
+describe("duration rounding", () => {
+  test("never shows 60 minutes", async () => {
+    const day = "2026-07-15T";
+    const summary = await getDaySummary(
+      fakeClient({
+        sleeps: [
+          sleep("s1", `${day}01:00:00Z`, `${day}01:59:36Z`), // 59.6 minutes
+          sleep("s2", `${day}03:00:00Z`, `${day}04:59:50Z`), // 7190 seconds
+          sleep("s3", `${day}06:00:00Z`, `${day}07:20:00Z`),
+        ],
+        feeds: [feed("f1", `${day}09:00:00Z`, "Breastfeeding", { durationSeconds: 3590 })],
+      }),
+      { date: "2026-07-15", timezone: "UTC", now: new Date("2026-07-16T12:00:00Z") },
+    );
+    expect(summary.timeline.map((t) => t.detail)).toEqual(["1h", "2h", "1h 20m", "1h"]);
+  });
+});
+
+describe("defaultToFirst", () => {
+  const client = fakeClient({ babies: [baby("b1", "Ada"), baby("b2", "Theo")] });
+
+  test("uses the first of several babies", async () => {
+    const summary = await getDaySummary(client, { timezone: "UTC", defaultToFirst: true });
+    expect(summary.baby.id).toBe("b1");
+  });
+
+  test("still uses the baby asked for, and rejects an unknown one", async () => {
+    expect((await resolveBaby(client, "b2", { defaultToFirst: true })).baby.id).toBe("b2");
+    expect(resolveBaby(client, "nope", { defaultToFirst: true })).rejects.toThrow(BabyNotFoundError);
+  });
+});

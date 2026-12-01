@@ -26,6 +26,9 @@ import {
   validateNonNegativeNumber,
 } from "./validation.js";
 
+/** Rows per request. Matches Supabase's default row limit, so a short page is the last one. */
+const PAGE_SIZE = 1000;
+
 export class Nestling {
   private supabase: SupabaseClient;
   private userId: string | null = null;
@@ -83,6 +86,7 @@ export class Nestling {
     if (error || !data.user) {
       throw new AuthenticationError(
         error?.message ?? "Sign-in failed — token may be invalid or revoked",
+        error != null && !isRefusal(error.status),
       );
     }
     this.userId = data.user.id;
@@ -109,9 +113,12 @@ export class Nestling {
     return { id: data.user.id, email: data.user.email ?? "" };
   }
 
-  /** Sign out and clean up */
+  /**
+   * End this client's session. The API token belongs to the user's own account, and Supabase
+   * signs out every device by default, so the scope must stay "local" to keep the app signed in.
+   */
   async close(): Promise<void> {
-    await this.supabase.auth.signOut();
+    await this.supabase.auth.signOut({ scope: "local" });
     this.authenticated = false;
     this.userId = null;
   }
@@ -165,23 +172,8 @@ class EntriesDomain<T> {
     validateDateRange(range);
     await this.client.ensureAuth();
 
-    let query = this.client
-      .getClient()
-      .from("entries")
-      .select("id, baby_id, type, data, start_at, end_at, timestamp, updated_at")
-      .eq("baby_id", babyId)
-      .eq("type", this.entryType)
-      .gte("timestamp", range.start.toISOString())
-      .lte("timestamp", range.end.toISOString())
-      .order("timestamp", { ascending: true })
-      .limit(1000);
-
-    const { data, error } = await query;
-    if (error) throw new NestlingError(error.message, "api", true, "Retry the request.");
-
-    return (data ?? [])
-      .map((row) => {
-        const raw = row as RawEntry;
+    return (await this.fetchEntries(babyId, range))
+      .map((raw) => {
         const decoded = this.decode(raw);
         return {
           decoded,
@@ -191,6 +183,30 @@ class EntriesDomain<T> {
       .filter(({ effectiveTimestamp }) => isWithinDateRange(effectiveTimestamp, range))
       .sort((left, right) => compareDateTimeStrings(left.effectiveTimestamp, right.effectiveTimestamp))
       .map(({ decoded }) => decoded);
+  }
+
+  /** Read every row in the range, one page at a time */
+  private async fetchEntries(babyId: string, range: DateRange): Promise<RawEntry[]> {
+    // Keyed by id: an entry added between requests can shift a row onto the next page as well
+    const rows = new Map<string, RawEntry>();
+    for (let offset = 0; ; offset += PAGE_SIZE) {
+      const { data, error } = await this.client
+        .getClient()
+        .from("entries")
+        .select("id, baby_id, type, data, start_at, end_at, timestamp, updated_at")
+        .eq("baby_id", babyId)
+        .eq("type", this.entryType)
+        .gte("timestamp", range.start.toISOString())
+        .lte("timestamp", range.end.toISOString())
+        .order("timestamp", { ascending: true })
+        .order("id", { ascending: true }) // stable order when timestamps match
+        .range(offset, offset + PAGE_SIZE - 1);
+      if (error) throw new NestlingError(error.message, "api", true, "Retry the request.");
+
+      const page = (data ?? []) as RawEntry[];
+      for (const row of page) rows.set(row.id, row);
+      if (page.length < PAGE_SIZE) return [...rows.values()];
+    }
   }
 
   /** Insert a new entry row */
@@ -361,8 +377,9 @@ function decodeSleep(raw: RawEntry): SleepEntry {
   const end = stringValue(d.end) ?? stringValue(d.endTime) ?? raw.end_at;
   let durationMinutes = numberValue(d.durationMinutes);
   if (durationMinutes === null && start && end) {
-    durationMinutes = Math.round(
-      (new Date(end).getTime() - new Date(start).getTime()) / 60000,
+    // Null when either time is not a valid date
+    durationMinutes = numberValue(
+      Math.round((new Date(end).getTime() - new Date(start).getTime()) / 60000),
     );
   }
   return {
@@ -423,6 +440,11 @@ function decodeDiary(raw: RawEntry): DiaryEntry {
 }
 
 // ── Helpers ──
+
+/** True when Supabase refused the credentials, rather than failing, timing out or rate limiting. */
+function isRefusal(status: number | undefined): boolean {
+  return status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
 
 function entryData(data: RawEntry["data"]): Record<string, unknown> {
   if (!data) return {};

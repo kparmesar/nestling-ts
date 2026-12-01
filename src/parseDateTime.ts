@@ -10,7 +10,7 @@
  *   - "just now" (alias for now)
  */
 
-import { zonedTimeToUtc } from "./time.js";
+import { isCalendarDate, zonedTimeToUtc } from "./time.js";
 
 const RELATIVE_PATTERN =
   /^(\d+)\s*(m|min|mins|minutes?|h|hr|hrs|hours?)\s*ago$/i;
@@ -55,10 +55,17 @@ export function parseUserDateTime(
 
   // ISO 8601 pass-through
   if (ISO_PATTERN.test(trimmed)) {
+    // Runtimes can roll impossible dates over (31 Feb becomes 3 Mar) instead of rejecting them.
+    if (!isCalendarDate(trimmed.slice(0, 10))) {
+      throw new Error(`Invalid date: ${trimmed.slice(0, 10)}`);
+    }
     // Without an offset, the time is wall-clock time in the given zone, not the runtime's zone.
     const local = trimmed.match(ISO_LOCAL_PATTERN);
     if (local && opts?.timezone && opts.isoInTimezone) {
       const [, y, mo, d, h, mi, sec] = local;
+      if (!isClockTime(+h, +mi, Number(sec ?? 0))) {
+        throw new Error(`Invalid ISO date/time: ${describeInput(trimmed)}`);
+      }
       const base = zonedTimeToUtc(+y, +mo, +d, +h, +mi, opts.timezone);
       if (Number.isNaN(base.getTime())) {
         throw new Error(`Invalid ISO date/time: ${describeInput(trimmed)}`);
@@ -105,10 +112,10 @@ export function parseUserDateTime(
   if (dateTimeInput) {
     const { dateStr, timeStr } = dateTimeInput;
     const { hours, minutes } = parseTimeComponent(timeStr);
-    const base = new Date(dateStr + "T00:00:00");
-    if (Number.isNaN(base.getTime())) {
+    if (!isCalendarDate(dateStr)) {
       throw new Error(`Invalid date: ${dateStr}`);
     }
+    const base = new Date(dateStr + "T00:00:00");
     return buildDateTime(base, hours, minutes, opts?.timezone);
   }
 
@@ -125,6 +132,12 @@ export function parseUserDateTime(
     `Could not parse date/time: ${describeInput(trimmed)}. ` +
       `Accepted formats: ISO 8601, "today 3pm", "yesterday 8:30pm", "3pm", "15:30", "2 hours ago", "now"`,
   );
+}
+
+/** ISO 8601 clock time; 24:00 means midnight at the end of the day. */
+function isClockTime(hours: number, minutes: number, seconds: number): boolean {
+  if (hours === 24) return minutes === 0 && seconds === 0;
+  return hours < 24 && minutes < 60 && seconds < 60;
 }
 
 function parseTimeComponent(str: string): { hours: number; minutes: number } {
@@ -292,48 +305,12 @@ function buildDateTime(
   timezone?: string,
 ): string {
   if (timezone) {
-    // Build the wall-clock time in the specified timezone by finding the UTC offset
-    // Create a date at the desired wall-clock time in UTC first
-    const year = base.getFullYear();
-    const month = base.getMonth();
-    const day = base.getDate();
-
-    // Use Intl to find the UTC offset for this timezone at this date/time
-    const utcGuess = new Date(Date.UTC(year, month, day, hours, minutes, 0));
-    const offset = getTimezoneOffsetMs(utcGuess, timezone);
-    const adjusted = new Date(utcGuess.getTime() - offset);
-    return adjusted.toISOString();
+    return zonedTimeToUtc(
+      base.getFullYear(), base.getMonth() + 1, base.getDate(), hours, minutes, timezone,
+    ).toISOString();
   }
 
   // No timezone specified — use local system time
   const d = new Date(base.getFullYear(), base.getMonth(), base.getDate(), hours, minutes, 0, 0);
   return d.toISOString();
-}
-
-/**
- * Get the offset (in ms) to subtract from a wall-clock time in `tz` to get UTC.
- * i.e. if it's 3pm in Europe/London (BST), offset is +1h = 3600000, so UTC = 3pm - 1h = 2pm.
- */
-function getTimezoneOffsetMs(refDate: Date, tz: string): number {
-  // Format the reference date in the target timezone to find its local components
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: tz,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  }).formatToParts(refDate);
-
-  const get = (type: string) =>
-    parseInt(parts.find((p) => p.type === type)?.value ?? "0", 10);
-
-  const tzTime = new Date(
-    Date.UTC(get("year"), get("month") - 1, get("day"), get("hour") === 24 ? 0 : get("hour"), get("minute"), get("second")),
-  );
-
-  // offset = tzTime - refDate (how far ahead the tz is from UTC)
-  return tzTime.getTime() - refDate.getTime();
 }

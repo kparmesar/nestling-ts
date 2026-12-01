@@ -1,6 +1,6 @@
 # nestling-ts
 
-TypeScript client, CLI, and MCP server for the [Nestling baby tracking app](https://www.nestling-app.com). Read and log sleep, feed, nappy, and diary data from your Nestling account — from your terminal, a TypeScript/Bun library, or via a [Model Context Protocol](https://modelcontextprotocol.io) server for Claude, ChatGPT, and other AI assistants.
+TypeScript client, CLI, and local MCP server for the [Nestling baby tracking app](https://www.nestling-app.com). Read and log sleep, feed, nappy, and diary data from your Nestling account — from your terminal, a TypeScript/Bun library, or via a [Model Context Protocol](https://modelcontextprotocol.io) server for AI assistants.
 
 > **Create-only writes.** The API can log new entries that sync to your app. It cannot update or delete existing entries — your data is always safe.
 
@@ -12,17 +12,7 @@ TypeScript client, CLI, and MCP server for the [Nestling baby tracking app](http
 
 ## Install
 
-From npm:
-
-```bash
-bun add -g nestling-ts
-# provides `nestling` and `nestling-mcp`
-
-# or add it to a project as a library
-bun add nestling-ts
-```
-
-From a source checkout:
+From a source checkout (not yet published to npm):
 
 ```bash
 cd nestling-ts
@@ -167,7 +157,7 @@ When adding new tools or direct Supabase writers, follow the root README's canon
 The server supports two transport modes:
 
 - **stdio** (default) — for local use with Claude Desktop, Claude Code, Cursor, etc.
-- **HTTP** (`--http`) — remote Streamable HTTP transport for Claude custom connectors, ChatGPT custom connectors, or any MCP-compatible client over the network.
+- **HTTP** (`--http`) — remote Streamable HTTP transport for Claude.ai web projects, ChatGPT custom connectors, or any MCP-compatible client over the network.
 
 ### Claude Desktop / Claude Code (stdio)
 
@@ -191,45 +181,48 @@ Point at the source checkout:
 
 > **Note:** the command must be `bun`/`bunx` — not `node`/`npx`. The package is published as raw TypeScript, which Bun executes directly.
 
-### Claude custom connector (remote MCP / HTTP mode)
+### Claude.ai web / remote MCP (HTTP mode)
 
-**Hosted (simplest — no setup required):**
-
-1. In Claude, go to **Customize → Connectors → Add custom connector** (Pro/Max) or ask an org owner to add it (Team/Enterprise).
-2. Set **URL** to `https://mcp.nestling-app.com/mcp` and click **Add**.
-3. Claude opens a sign-in page — paste your API token from Nestling → **Settings → Data → API Token**.
-4. Done. Claude can now read and log your baby's data.
-
-No ngrok, no ports, no self-hosting. Each user authenticates with their own token via OAuth.
-
-**Self-hosted:**
-
-Run the MCP server in HTTP mode yourself:
+Run the MCP server in HTTP mode for remote access:
 
 ```bash
-# Single-user (token from env)
 export NESTLING_API_TOKEN="your-token"
+export NESTLING_TIMEZONE="Europe/London"
 bun run nestling-mcp -- --http
 # Nestling MCP server (HTTP) listening on http://localhost:8787/mcp
-
-# Multi-user (no env token; each request authenticates via Bearer header)
-bun run nestling-mcp -- --http
-# Users pass their own token as Authorization: Bearer <token>
 ```
 
 Set a custom port with `PORT=3000 bun run nestling-mcp -- --http`.
 
-For public access, put the server behind HTTPS (Cloudflare Tunnel, nginx, etc.) — Claude connects from Anthropic's cloud, so localhost won't work.
+In Claude.ai, add a remote MCP server connection pointing to your endpoint (e.g. via a tunnel like ngrok, Cloudflare Tunnel, or a VPS):
+
+```
+URL: https://your-tunnel.ngrok.io/mcp
+```
 
 ### ChatGPT custom connector
 
-ChatGPT supports MCP tool servers as custom connectors in GPT Builder. Use the hosted endpoint or run your own:
+ChatGPT supports MCP tool servers as custom connectors in GPT Builder. Run the HTTP server and expose it via a public URL, then add it as an "Action" in your custom GPT:
 
-1. Use the hosted URL or run `bun run nestling-mcp -- --http` on a server.
+1. Run `bun run nestling-mcp -- --http` on a server or use a tunnel.
 2. In ChatGPT GPT Builder → Actions → "Add action".
-3. Set the server URL to your `/mcp` endpoint.
-4. Set auth to **Bearer** and paste your Nestling API token.
-5. ChatGPT will discover tools automatically via the MCP protocol.
+3. Set the server URL to your public `/mcp` endpoint.
+4. ChatGPT will discover tools automatically via the MCP protocol.
+
+> **Tip:** For production use, put the HTTP server behind HTTPS (required by ChatGPT). Cloudflare Tunnel or ngrok provide this for free.
+
+### Deploy to a server
+
+```bash
+# Clone and install
+git clone https://github.com/ADevBelorth/nestling-ts.git
+cd nestling-ts && bun install
+
+# Run in HTTP mode
+NESTLING_API_TOKEN="..." NESTLING_TIMEZONE="Europe/London" PORT=8787 bun run nestling-mcp -- --http
+```
+
+For persistent deployments, use a process manager like `pm2` or a Docker container.
 
 ### Tools
 
@@ -276,8 +269,7 @@ Read tools return data; write tools create new entries (no update or delete).
 - **Create-only writes** — the API can add new entries but cannot update or delete existing ones.
 - **User-scoped** — authenticates as a regular Nestling user via Supabase Auth. Row Level Security ensures you can only access your own babies and data (plus any shared with you).
 - **No service keys** — uses the Supabase **anon** key, not a service role key. The anon key is safe to distribute; it only enables RLS-protected access.
-- **Local or self-hosted remote** — in stdio mode, credentials stay on your machine. In HTTP mode, each user authenticates per-session with their own Bearer token.
-- **Per-user isolation** — the HTTP server creates a separate authenticated session per token. Users can only access their own data via Supabase RLS.
+- **Local only** — the MCP server runs on your machine. Credentials never leave your device.
 - **Short-lived sessions** — Supabase JWTs expire after 1 hour and are auto-refreshed. Your long-lived API token is only used to bootstrap the session.
 
 ## Getting your API token

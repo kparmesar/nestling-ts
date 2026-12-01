@@ -3,6 +3,7 @@ import { Nestling } from "../client.js";
 import type { FeedSide, FeedType, NappyType } from "../types.js";
 import { NestlingError } from "../types.js";
 import { parseUserDateTime } from "../parseDateTime.js";
+import { ageString, checkTimeZone, createEscapeFilter, parseArgs, parseDays, parseTags } from "./helpers.js";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
@@ -43,6 +44,7 @@ async function askHiddenLine(question: string): Promise<string> {
 
   return await new Promise((resolve, reject) => {
     let answer = "";
+    const removeEscapes = createEscapeFilter();
 
     const cleanup = () => {
       process.stdin.off("data", onData);
@@ -51,7 +53,7 @@ async function askHiddenLine(question: string): Promise<string> {
     };
 
     const onData = (chunk: string | Buffer) => {
-      const text = chunk.toString();
+      const text = removeEscapes(chunk.toString());
 
       for (const char of text) {
         if (char === "\u0003") {
@@ -72,7 +74,7 @@ async function askHiddenLine(question: string): Promise<string> {
           continue;
         }
 
-        if (char >= " " && char !== "\u001b") {
+        if (char >= " ") {
           answer += char;
         }
       }
@@ -94,22 +96,35 @@ function isConfig(value: unknown): value is Config {
   );
 }
 
+/** The config file, read once per run. Undefined until then. */
+let savedConfig: Config | null | undefined;
+
 function loadConfig(): Config | null {
-  try {
-    const raw = fs.readFileSync(CONFIG_FILE, "utf-8");
-    const parsed = JSON.parse(raw);
-    return isConfig(parsed) ? parsed : null;
-  } catch {
-    return null;
+  if (savedConfig === undefined) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf-8"));
+      savedConfig = isConfig(parsed) ? parsed : null;
+    } catch {
+      savedConfig = null;
+    }
   }
+  return savedConfig;
+}
+
+/** Time zone from --tz, which overrides the environment and the config file */
+let timeZoneOption: string | undefined;
+
+function getTimeZone(): string | undefined {
+  return timeZoneOption ?? process.env.NESTLING_TIMEZONE ?? loadConfig()?.timezone;
 }
 
 function saveConfig(config: Config): void {
-  fs.mkdirSync(CONFIG_DIR, { recursive: true });
+  fs.mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2) + "\n", {
     mode: 0o600,
   });
   fs.chmodSync(CONFIG_FILE, 0o600);
+  savedConfig = config;
 }
 
 function getConfig(): Config {
@@ -152,14 +167,15 @@ async function getClient(): Promise<Nestling> {
 function formatDate(iso: string | null): string {
   if (!iso) return "—";
   const d = new Date(iso);
-  const timeZone = process.env.NESTLING_TIMEZONE ?? loadConfig()?.timezone;
+  const timeZone = getTimeZone();
   return d.toLocaleString(undefined, timeZone ? { timeZone } : undefined);
 }
 
 function formatDuration(minutes: number | null): string {
   if (minutes === null) return "—";
-  const h = Math.floor(minutes / 60);
-  const m = minutes % 60;
+  const total = Math.round(minutes);
+  const h = Math.floor(total / 60);
+  const m = total % 60;
   if (h > 0) return `${h}h ${m}m`;
   return `${m}m`;
 }
@@ -171,7 +187,7 @@ function daysAgoRange(days: number): { start: Date; end: Date } {
 }
 
 function resolveTime(input: string): string {
-  const tz = process.env.NESTLING_TIMEZONE ?? loadConfig()?.timezone;
+  const tz = getTimeZone();
   return parseUserDateTime(input, tz ? { timezone: tz } : undefined);
 }
 
@@ -207,6 +223,7 @@ async function cmdLogin(): Promise<void> {
     "API Token (from Nestling app → Settings → Data → API Token): ",
   );
   const timezone = await askLine("Timezone (e.g. Europe/London, leave blank for UTC): ");
+  if (timezone) checkTimeZone(timezone);
 
   // Verify credentials
   const client = new Nestling({ apiToken: refreshToken });
@@ -250,20 +267,6 @@ async function cmdBabies(json: boolean): Promise<void> {
     const age = b.birthDate ? ageString(b.birthDate) : "";
     console.log(`• ${b.nickname ?? "Unnamed"} (id: ${b.id})${age ? `  ${age}` : ""}`);
   }
-}
-
-function ageString(birthDate: string): string {
-  const birth = new Date(birthDate);
-  const now = new Date();
-  const months = (now.getFullYear() - birth.getFullYear()) * 12 + (now.getMonth() - birth.getMonth());
-  if (months < 1) {
-    const days = Math.floor((now.getTime() - birth.getTime()) / (24 * 60 * 60 * 1000));
-    return `${days} days old`;
-  }
-  if (months < 24) return `${months} months old`;
-  const years = Math.floor(months / 12);
-  const rem = months % 12;
-  return rem > 0 ? `${years}y ${rem}m old` : `${years}y old`;
 }
 
 async function resolveBabyId(client: Nestling, babyArg?: string): Promise<string> {
@@ -452,8 +455,9 @@ Time formats (all commands accept these):
   Time only:    3pm, 3:30pm, 15:30 (assumes today)
   Relative:     now, 5 minutes ago, 2 hours ago, 30m ago
 
-Global options:
+Global options (these work before or after the command):
   --baby <name|id>                 Select a specific baby (defaults to first)
+  --tz <zone>                      Use this time zone for this command (e.g. Europe/London)
   --help                           Show this help message
 `);
 }
@@ -468,24 +472,14 @@ async function main(): Promise<void> {
     process.exit(0);
   }
 
-  const command = args[0];
-  const subcommand = args[1];
-
-  // Parse global --baby flag
-  const babyIdx = args.indexOf("--baby");
-  const babyArg = babyIdx >= 0 ? args[babyIdx + 1] : undefined;
-
-  // Parse common flags
-  const jsonFlag = args.includes("--json");
-  const daysIdx = args.indexOf("--days");
-  const days = daysIdx >= 0 ? parseInt(args[daysIdx + 1], 10) : 7;
-
-  const getFlag = (flag: string): string | undefined => {
-    const idx = args.indexOf(flag);
-    return idx >= 0 ? args[idx + 1] : undefined;
-  };
-
   try {
+    const { command, subcommand, getFlag, json: jsonFlag } = parseArgs(args);
+    const babyArg = getFlag("--baby");
+    const tz = getFlag("--tz");
+    if (tz !== undefined) timeZoneOption = checkTimeZone(tz);
+    const daysArg = getFlag("--days");
+    const days = daysArg === undefined ? 7 : parseDays(daysArg);
+
     switch (command) {
       case "login":
         await cmdLogin();
@@ -559,7 +553,7 @@ async function main(): Promise<void> {
             process.exit(1);
           }
           const tagsStr = getFlag("--tags");
-          const tags = tagsStr ? tagsStr.split(",").map((t) => t.trim()) : undefined;
+          const tags = tagsStr ? parseTags(tagsStr) : undefined;
           await cmdDiaryLog(at, text, babyArg, tags);
         } else if (subcommand === "history") {
           await cmdDiaryHistory(days, babyArg, jsonFlag);
@@ -569,7 +563,7 @@ async function main(): Promise<void> {
         break;
 
       default:
-        console.error(`Unknown command: ${command}`);
+        console.error(command ? `Unknown command: ${command}` : "No command given.");
         printUsage();
         process.exit(1);
     }

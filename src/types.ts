@@ -148,11 +148,12 @@ export class NestlingError extends Error {
 }
 
 export class AuthenticationError extends NestlingError {
-  constructor(message = "Authentication failed") {
+  /** `retryable` is true when sign-in could not be checked (network or server trouble), not refused. */
+  constructor(message = "Authentication failed", retryable = false) {
     super(
       message,
       "authentication",
-      false,
+      retryable,
       "Check your refresh token, Supabase URL, and anon key. You may need to generate a new token from the Nestling app.",
     );
     this.name = "AuthenticationError";

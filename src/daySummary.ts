@@ -53,8 +53,15 @@ export function babyName(baby: Baby): string {
   return baby.nickname?.trim() || "Your baby";
 }
 
-/** Pick the requested baby, or the only baby when none is given. */
-export async function resolveBaby(client: Nestling, babyId: string | undefined): Promise<{ baby: Baby; babies: Baby[] }> {
+/**
+ * Pick the requested baby, or the only baby when none is given.
+ * With `defaultToFirst`, an account with several babies uses the first one instead of asking.
+ */
+export async function resolveBaby(
+  client: Nestling,
+  babyId: string | undefined,
+  { defaultToFirst = false }: { defaultToFirst?: boolean } = {},
+): Promise<{ baby: Baby; babies: Baby[] }> {
   const babies = await client.babies.list();
   if (babies.length === 0) {
     throw new NestlingError(
@@ -69,7 +76,7 @@ export async function resolveBaby(client: Nestling, babyId: string | undefined):
     if (!baby) throw new BabyNotFoundError(babyId);
     return { baby, babies };
   }
-  if (babies.length > 1) {
+  if (babies.length > 1 && !defaultToFirst) {
     throw new NestlingError(
       `This account has ${babies.length} babies. Say which one: ${babies.map((b) => `${babyName(b)} (${b.id})`).join(", ")}.`,
       "validation",
@@ -85,8 +92,10 @@ function lower(value: string | null): string {
 }
 
 function formatMinutes(minutes: number): string {
-  const h = Math.floor(minutes / 60);
-  const m = Math.round(minutes % 60);
+  // Round first, so 59.6 becomes "1h" and never "60m"
+  const total = Math.round(minutes);
+  const h = Math.floor(total / 60);
+  const m = total % 60;
   if (h === 0) return `${m}m`;
   return m === 0 ? `${h}h` : `${h}h ${m}m`;
 }
@@ -139,14 +148,14 @@ function time(value: string | null): number {
 /** Build the summary for one baby and one calendar day in `tz`. */
 export async function getDaySummary(
   client: Nestling,
-  opts: { babyId?: string; date?: string; timezone: string; now?: Date },
+  opts: { babyId?: string; date?: string; timezone: string; now?: Date; defaultToFirst?: boolean },
 ): Promise<DaySummary> {
   const now = opts.now ?? new Date();
   const tz = opts.timezone;
   const today = dateInZone(now, tz);
   const date = opts.date ?? today;
   const { start, end } = dayBounds(date, tz);
-  const { baby, babies } = await resolveBaby(client, opts.babyId);
+  const { baby, babies } = await resolveBaby(client, opts.babyId, { defaultToFirst: opts.defaultToFirst });
 
   // Sleep is indexed by its start, so look back a day to catch overnight sleep.
   const lastMs = end.getTime() - 1;

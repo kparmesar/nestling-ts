@@ -125,8 +125,7 @@
             "log a bottle",
             "log bottle feed",
             "log a {amount} ml bottle",
-            "log {amount} ounce bottle",
-            "log {amount} ounces bottle"
+            "log {amount} {unit} bottle"
           ]
         },
         {
@@ -257,7 +256,7 @@
               "id": "ml",
               "name": {
                 "value": "ml",
-                "synonyms": ["millilitres", "milliliters", "mils"]
+                "synonyms": ["millilitre", "millilitres", "milliliter", "milliliters", "mils"]
               }
             },
             {

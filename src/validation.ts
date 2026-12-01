@@ -1,11 +1,13 @@
 import type { DateRange } from "./types.js";
 import { InvalidDateRangeError, NestlingError } from "./types.js";
+import { isCalendarDate } from "./time.js";
 
 const ISO_DATE_TIME_PATTERN =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/;
 
 export function isIsoDateTimeString(value: string): boolean {
-  if (!ISO_DATE_TIME_PATTERN.test(value)) {
+  // Some runtimes roll impossible dates over (31 Feb becomes 3 Mar), so check the date itself.
+  if (!ISO_DATE_TIME_PATTERN.test(value) || !isCalendarDate(value.slice(0, 10))) {
     return false;
   }
 

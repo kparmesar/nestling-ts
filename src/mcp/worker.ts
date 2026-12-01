@@ -7,6 +7,8 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { Nestling } from "../client.js";
+import { AuthenticationError } from "../types.js";
+import { b64url, decryptAuthCode, encryptAuthCode, isStrongSecret } from "./crypto.js";
 import { ENTRYPOINT_ICONS, registerNestlingTools, SERVER_VERSION } from "./tools.js";
 
 // ── Types ──
@@ -19,24 +21,79 @@ interface Env {
 
 // ── Client cache (persists within isolate lifetime, with TTL) ──
 
-interface CachedClient { client: Nestling; createdAt: number; }
+/** The part of Cloudflare's ExecutionContext used here: keeps work running after the response. */
+interface Context { waitUntil(promise: Promise<unknown>): void; }
+
+interface CachedClient { client: Nestling; createdAt: number; lastUsedAt: number; }
+/** Least recently used first */
 const clientCache = new Map<string, CachedClient>();
 const CLIENT_TTL_MS = 60 * 60 * 1000; // 1 hour
+const CLIENT_CACHE_MAX = 500;
+
+// Evicted clients wait here until their last request has surely finished. Closing one
+// mid-request would make the rest of that request run signed out and return no data.
+const retiredClients: CachedClient[] = [];
+const CLIENT_IN_USE_MS = 2 * 60 * 1000;
+
+function evictClient(token: string): void {
+  const entry = clientCache.get(token);
+  if (!entry) return;
+  clientCache.delete(token);
+  retiredClients.push(entry);
+}
+
+/** Cache a client, first dropping expired entries and then the least recently used. */
+function cacheClient(token: string, client: Nestling, now: number): void {
+  evictClient(token); // a concurrent sign-in may have cached one already
+  for (const [key, entry] of clientCache) {
+    if (now - entry.createdAt >= CLIENT_TTL_MS) evictClient(key);
+  }
+  for (const key of clientCache.keys()) {
+    if (clientCache.size < CLIENT_CACHE_MAX) break;
+    evictClient(key);
+  }
+  clientCache.set(token, { client, createdAt: now, lastUsedAt: now });
+}
+
+/** End the session of every evicted client that is no longer in use. */
+async function closeRetiredClients(): Promise<void> {
+  const now = Date.now();
+  const idle = retiredClients.filter((entry) => now - entry.lastUsedAt >= CLIENT_IN_USE_MS);
+  for (const entry of idle) retiredClients.splice(retiredClients.indexOf(entry), 1);
+  await Promise.all(idle.map((entry) => closeQuietly(entry.client)));
+}
+
+async function closeQuietly(client: Nestling): Promise<void> {
+  try {
+    await client.close();
+  } catch {
+    // The session expires by itself
+  }
+}
 
 // ── Rate limiter (sliding window per token, persists within isolate) ──
 
 interface RateBucket { timestamps: number[]; }
+/** Least recently used first */
 const rateBuckets = new Map<string, RateBucket>();
 const RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 minute
 const RATE_LIMIT_MAX_REQUESTS = 120; // 120 requests per minute per token
+const RATE_BUCKETS_MAX = 500;
 
 function isRateLimited(token: string): boolean {
   const now = Date.now();
-  let bucket = rateBuckets.get(token);
-  if (!bucket) {
-    bucket = { timestamps: [] };
-    rateBuckets.set(token, bucket);
+  const bucket = rateBuckets.get(token) ?? { timestamps: [] };
+  rateBuckets.delete(token);
+  if (rateBuckets.size >= RATE_BUCKETS_MAX) {
+    for (const [key, { timestamps }] of rateBuckets) {
+      if (now - (timestamps.at(-1) ?? 0) >= RATE_LIMIT_WINDOW_MS) rateBuckets.delete(key);
+    }
+    for (const key of rateBuckets.keys()) {
+      if (rateBuckets.size < RATE_BUCKETS_MAX) break;
+      rateBuckets.delete(key);
+    }
   }
+  rateBuckets.set(token, bucket); // re-adding moves it to the end
   // Evict old timestamps outside the window
   bucket.timestamps = bucket.timestamps.filter(t => now - t < RATE_LIMIT_WINDOW_MS);
   if (bucket.timestamps.length >= RATE_LIMIT_MAX_REQUESTS) {
@@ -68,14 +125,20 @@ function signInKey(token: string, ip: string): string {
 
 class TooManySignInsError extends Error {}
 
-async function signInLimited(token: string, ip: string): Promise<Nestling> {
+/** True when sign-in could not be checked, so the token may still be good. */
+function isTemporary(e: unknown): boolean {
+  return e instanceof TooManySignInsError || (e instanceof AuthenticationError && e.retryable);
+}
+
+async function signInLimited<T>(token: string, ip: string, signIn: (token: string) => Promise<T>): Promise<T> {
   const now = Date.now();
   const key = signInKey(token, ip);
   const recent = (failedSignIns.get(key) ?? []).filter(t => now - t < FAILED_SIGN_IN_WINDOW_MS);
   if (recent.length >= FAILED_SIGN_IN_MAX) throw new TooManySignInsError();
   try {
-    return await getOrCreateClient(token);
+    return await signIn(token);
   } catch (e) {
+    if (isTemporary(e)) throw e; // an outage is not a guess
     recent.push(now);
     if (failedSignIns.size > 10_000) failedSignIns.clear(); // bound memory in a long-lived isolate
     failedSignIns.set(key, recent);
@@ -83,38 +146,7 @@ async function signInLimited(token: string, ip: string): Promise<Nestling> {
   }
 }
 
-// ── Crypto helpers for stateless auth codes ──
-
-function b64url(buf: Uint8Array): string {
-  return btoa(String.fromCharCode(...buf)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-function b64urlDecode(s: string): Uint8Array {
-  const b = s.replace(/-/g, "+").replace(/_/g, "/");
-  const bin = atob(b);
-  return Uint8Array.from(bin, c => c.charCodeAt(0));
-}
-async function deriveKey(secret: string, purpose = ""): Promise<CryptoKey> {
-  // Auth codes use the bare secret (unchanged so in-flight codes survive deploys); access tokens use a separate key
-  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(purpose ? `${secret}:${purpose}` : secret));
-  return crypto.subtle.importKey("raw", hash, "AES-GCM", false, ["encrypt", "decrypt"]);
-}
-async function encryptAuthCode(payload: object, secret: string, purpose = ""): Promise<string> {
-  const key = await deriveKey(secret, purpose);
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(JSON.stringify(payload)));
-  const buf = new Uint8Array(12 + ct.byteLength);
-  buf.set(iv);
-  buf.set(new Uint8Array(ct), 12);
-  return b64url(buf);
-}
-async function decryptAuthCode(code: string, secret: string, purpose = ""): Promise<any> {
-  const key = await deriveKey(secret, purpose);
-  const buf = b64urlDecode(code);
-  const iv = buf.slice(0, 12);
-  const ct = buf.slice(12);
-  const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ct);
-  return JSON.parse(new TextDecoder().decode(pt));
-}
+// ── Access and refresh tokens ──
 
 // Access tokens wrap the user's API token so the bearer credential issued to MCP
 // clients only works against this server, not as a Nestling sign-in.
@@ -212,7 +244,9 @@ function escapeHTML(s: string): string {
 const HTML_HEADERS: Record<string, string> = {
   "Content-Type": "text/html;charset=utf-8",
   "Cache-Control": "no-store",
-  "Referrer-Policy": "no-referrer",
+  // Not "no-referrer": that makes browsers send "Origin: null" with the sign-in form (see isSameOriginPost)
+  "Referrer-Policy": "same-origin",
+  "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
   "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src https://nestling-app.com; frame-ancestors 'none'; base-uri 'none'",
@@ -309,16 +343,31 @@ function needsAuth(body: string): boolean {
 // ── Auth ──
 
 async function getOrCreateClient(token: string): Promise<Nestling> {
+  const now = Date.now();
   const cached = clientCache.get(token);
-  if (cached && Date.now() - cached.createdAt < CLIENT_TTL_MS) {
+  if (cached && now - cached.createdAt < CLIENT_TTL_MS) {
+    cached.lastUsedAt = now;
+    clientCache.delete(token);
+    clientCache.set(token, cached); // re-adding moves it to the end
     return cached.client;
   }
-  // Evict stale entry if expired
-  if (cached) clientCache.delete(token);
+  evictClient(token);
   const c = new Nestling({ apiToken: token });
   await c.signIn();
-  clientCache.set(token, { client: c, createdAt: Date.now() });
+  cacheClient(token, c, Date.now());
   return c;
+}
+
+/** Check a token with Supabase itself, never the cache, so a replaced token fails at once. */
+async function verifyTokenFresh(token: string): Promise<void> {
+  const c = new Nestling({ apiToken: token });
+  try {
+    await c.signIn();
+  } catch (e) {
+    if (!isTemporary(e)) evictClient(token); // stop serving MCP calls with it too
+    throw e;
+  }
+  await closeQuietly(c);
 }
 
 function extractBearerToken(req: Request): string | null {
@@ -328,330 +377,398 @@ function extractBearerToken(req: Request): string | null {
   return match?.[1] ?? null;
 }
 
+/**
+ * CSRF check for the sign-in form. Browsers set Sec-Fetch-Site themselves, so it decides when
+ * present ("none" means the user started it, such as a reload). Older browsers send only Origin.
+ */
+function isSameOriginPost(req: Request, issuer: string): boolean {
+  const site = req.headers.get("sec-fetch-site");
+  if (site) return site === "same-origin" || site === "none";
+  const origin = req.headers.get("origin");
+  return origin === null || origin === issuer;
+}
+
+/** A text field from a form; null when it is missing or a file. */
+function formText(form: FormData, name: string): string | null {
+  const value: unknown = form.get(name);
+  return typeof value === "string" ? value : null;
+}
+
+// ── Response headers ──
+
+// CORS: intentionally permissive ("*") because MCP clients connect from diverse origins.
+// Authentication is enforced via Bearer tokens, not origin checks.
+const corsHeaders: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version",
+  "Access-Control-Expose-Headers": "Mcp-Session-Id",
+};
+
+const securityHeaders: Record<string, string> = {
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+};
+
+const hstsHeaders: Record<string, string> = {
+  "Strict-Transport-Security": "max-age=63072000; includeSubDomains; preload",
+};
+
+/** Copy of `res` with the chosen header groups. Headers the response already sets win. */
+function withHeaders(res: Response, { cors = false, security = false, hsts = false }: { cors?: boolean; security?: boolean; hsts?: boolean }): Response {
+  // Copied because some responses, such as redirects, have read-only headers
+  const headers = new Headers(res.headers);
+  const extra = { ...(cors && corsHeaders), ...(security && securityHeaders), ...(hsts && hstsHeaders) };
+  for (const [name, value] of Object.entries(extra)) {
+    if (!headers.has(name)) headers.set(name, value);
+  }
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
+
 // ── Worker fetch handler ──
 
 export default {
-  async fetch(req: Request, env: Env): Promise<Response> {
-    const url = new URL(req.url);
-    const issuer = `${url.protocol}//${url.host}`;
-    const resourceMetadataUrl = `${issuer}/.well-known/oauth-protected-resource/mcp`;
-    const clientIp = req.headers.get("cf-connecting-ip") ?? "unknown";
-
-    // CORS: intentionally permissive ("*") because MCP clients connect from diverse origins.
-    // Authentication is enforced via Bearer tokens, not origin checks.
-    const corsHeaders: Record<string, string> = {
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization, Mcp-Session-Id",
-      "Access-Control-Expose-Headers": "Mcp-Session-Id",
-    };
-
-    // Security headers applied to all responses
-    const securityHeaders: Record<string, string> = {
-      "X-Content-Type-Options": "nosniff",
-      "Strict-Transport-Security": "max-age=63072000; includeSubDomains; preload",
-      "X-Frame-Options": "DENY",
-    };
-
-    // CORS preflight
-    if (req.method === "OPTIONS") {
-      return new Response(null, { headers: { ...corsHeaders, ...securityHeaders } });
-    }
-
-    // Health check
-    if (url.pathname === "/health") {
-      return new Response(JSON.stringify({ status: "ok" }), { headers: { "Content-Type": "application/json", ...securityHeaders } });
-    }
-
-    // Same-host icon endpoint for server metadata discovery
-    if (url.pathname === "/icon.png") {
-      const upstream = await fetch(HOSTED_ICON_SOURCE_URL, {
-        headers: { Accept: "image/png,image/*;q=0.8,*/*;q=0.5" },
-      });
-
-      if (!upstream.ok || !upstream.body) {
-        return new Response("Icon unavailable", { status: 502 });
-      }
-
-      return new Response(upstream.body, {
-        headers: {
-          "Content-Type": upstream.headers.get("content-type") ?? "image/png",
-          "Cache-Control": "public, max-age=86400",
-          "Access-Control-Allow-Origin": "*",
-        },
-      });
-    }
-
-    // OpenAI plugin domain verification
-    if (url.pathname === "/.well-known/openai-apps-challenge") {
-      if (!env.OPENAI_APPS_CHALLENGE) return new Response("Not Found", { status: 404, headers: securityHeaders });
-      return new Response(env.OPENAI_APPS_CHALLENGE, { headers: { "Content-Type": "text/plain;charset=utf-8", "Cache-Control": "no-store", ...securityHeaders } });
-    }
-
-    // Monochrome sidebar icons for plugin entrypoints
-    const iconMatch = url.pathname.match(/^\/icons\/([a-z-]+)\.svg$/);
-    if (iconMatch && ENTRYPOINT_ICONS[iconMatch[1]]) {
-      return new Response(ENTRYPOINT_ICONS[iconMatch[1]], {
-        headers: { "Content-Type": "image/svg+xml", "Cache-Control": "public, max-age=86400", "Access-Control-Allow-Origin": "*", ...securityHeaders },
-      });
-    }
-
-    // ── OAuth 2.0 endpoints ──
-
-    // Authorization server metadata
-    if (url.pathname === "/.well-known/oauth-authorization-server") {
-      return Response.json(oauthMeta(issuer), { headers: { "Cache-Control": "public, max-age=3600" } });
-    }
-
-    // Protected resource metadata (for /mcp resource)
-    if (url.pathname === "/.well-known/oauth-protected-resource" || url.pathname === "/.well-known/oauth-protected-resource/mcp") {
-      return Response.json({
-        resource: `${issuer}/mcp`,
-        authorization_servers: [issuer],
-        bearer_methods_supported: ["header"],
-      }, { headers: { "Cache-Control": "public, max-age=3600" } });
-    }
-
-    // Dynamic client registration (RFC 7591)
-    if (url.pathname === "/oauth/register" && req.method === "POST") {
-      let body: Record<string, unknown>;
-      try { body = await req.json() as Record<string, unknown>; } catch {
-        return Response.json({ error: "invalid_client_metadata", error_description: "Body must be JSON" }, { status: 400 });
-      }
-      const redirectUris = body.redirect_uris;
-      if (!Array.isArray(redirectUris) || redirectUris.length === 0 || redirectUris.length > 10 || !redirectUris.every(isAllowedRedirectUri)) {
-        return Response.json({ error: "invalid_redirect_uri", error_description: "redirect_uris must be a supported MCP client callback or a loopback address" }, { status: 400 });
-      }
-      const clientName = typeof body.client_name === "string" ? body.client_name.slice(0, 100) : "MCP Client";
-      return Response.json({
-        client_id: crypto.randomUUID(),
-        client_name: clientName,
-        redirect_uris: redirectUris,
-        grant_types: ["authorization_code", "refresh_token"],
-        response_types: ["code"],
-        token_endpoint_auth_method: "none",
-      }, { status: 201 });
-    }
-
-    // Authorization endpoint
-    if (url.pathname === "/oauth/authorize") {
-      if (req.method === "GET") {
-        // Show login form
-        const params = {
-          client_id: url.searchParams.get("client_id") ?? "",
-          redirect_uri: url.searchParams.get("redirect_uri") ?? "",
-          state: url.searchParams.get("state") ?? undefined,
-          code_challenge: url.searchParams.get("code_challenge") ?? "",
-          code_challenge_method: url.searchParams.get("code_challenge_method") ?? "S256",
-        };
-        if (!isAllowedRedirectUri(params.redirect_uri)) {
-          return errorHTML("This app isn't allowed to connect to Nestling.");
-        }
-        if (!params.code_challenge || params.code_challenge_method !== "S256") {
-          return errorHTML("This app sent an incomplete sign-in request. Please try again from the app.");
-        }
-        return new Response(authorizeHTML(params), { headers: HTML_HEADERS });
-      }
-
-      if (req.method === "POST") {
-        // Process login form submission
-        const form = await req.formData();
-        const token = (form.get("token") as string)?.trim();
-        const redirectUri = form.get("redirect_uri") as string;
-        const state = form.get("state") as string | null;
-        const codeChallenge = form.get("code_challenge") as string;
-        const clientId = form.get("client_id") as string;
-
-        if (!token || !redirectUri || !codeChallenge) {
-          return errorHTML("Some details are missing. Please try again from the app.");
-        }
-        if (!isAllowedRedirectUri(redirectUri)) {
-          return errorHTML("This app isn't allowed to connect to Nestling.");
-        }
-
-        // Validate the token by trying to sign in
-        try {
-          await signInLimited(token, clientIp);
-        } catch (e) {
-          if (e instanceof TooManySignInsError) return errorHTML("Too many attempts. Wait 10 minutes, then try again.", 429);
-          // Show form again with error
-          const params = { client_id: clientId ?? "", redirect_uri: redirectUri, state: state ?? undefined, code_challenge: codeChallenge, code_challenge_method: "S256" };
-          return new Response(authorizeHTML(params, "That token didn't work. Check it and try again."), { headers: HTML_HEADERS });
-        }
-
-        // Create encrypted auth code
-        const code = await encryptAuthCode({
-          token,
-          codeChallenge,
-          redirectUri,
-          clientId,
-          exp: Date.now() + 5 * 60 * 1000, // 5 min expiry
-        }, env.OAUTH_SECRET);
-
-        const callback = new URL(redirectUri);
-        callback.searchParams.set("code", code);
-        if (state) callback.searchParams.set("state", state);
-        callback.searchParams.set("iss", issuer);
-
-        return Response.redirect(callback.toString(), 302);
-      }
-    }
-
-    // Token endpoint
-    if (url.pathname === "/oauth/token" && req.method === "POST") {
-      let body: Record<string, string>;
-      const ct = req.headers.get("content-type") ?? "";
-      try {
-        if (ct.includes("application/x-www-form-urlencoded")) {
-          const form = await req.formData();
-          body = Object.fromEntries(form.entries()) as Record<string, string>;
-        } else {
-          body = await req.json() as Record<string, string>;
-        }
-      } catch {
-        return Response.json({ error: "invalid_request", error_description: "Body must be form-encoded or JSON" }, { status: 400 });
-      }
-
-      const { grant_type, code, code_verifier, redirect_uri, client_id } = body;
-
-      if (grant_type === "refresh_token") {
-        const apiToken = typeof body.refresh_token === "string" ? await apiTokenFromRefreshToken(body.refresh_token, `${issuer}/mcp`, env.OAUTH_SECRET) : null;
-        if (!apiToken) {
-          return Response.json({ error: "invalid_grant", error_description: "Invalid or expired refresh token" }, { status: 400 });
-        }
-        // The API token stops working when the user creates a new one; make them reconnect then.
-        try {
-          await signInLimited(apiToken, clientIp);
-        } catch {
-          return Response.json({ error: "invalid_grant", error_description: "Sign in to Nestling again" }, { status: 400 });
-        }
-        return Response.json(await issueTokens(apiToken, `${issuer}/mcp`, env.OAUTH_SECRET), { headers: { "Cache-Control": "no-store" } });
-      }
-
-      if (grant_type !== "authorization_code" || !code) {
-        return Response.json({ error: "unsupported_grant_type" }, { status: 400 });
-      }
-
-      let payload: { token: string; codeChallenge: string; redirectUri: string; clientId: string; exp: number };
-      try {
-        payload = await decryptAuthCode(code, env.OAUTH_SECRET);
-      } catch {
-        return Response.json({ error: "invalid_grant", error_description: "Invalid or expired authorization code" }, { status: 400 });
-      }
-
-      // Check expiry
-      if (Date.now() > payload.exp) {
-        return Response.json({ error: "invalid_grant", error_description: "Authorization code expired" }, { status: 400 });
-      }
-
-      // The code must be redeemed by the same client, for the same redirect, it was issued to
-      if ((redirect_uri && redirect_uri !== payload.redirectUri) || (client_id && payload.clientId && client_id !== payload.clientId)) {
-        return Response.json({ error: "invalid_grant", error_description: "Authorization code was issued to a different client" }, { status: 400 });
-      }
-
-      // Verify PKCE (mandatory — public clients have no other proof of possession)
-      if (!code_verifier) {
-        return Response.json({ error: "invalid_request", error_description: "code_verifier is required" }, { status: 400 });
-      }
-      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(code_verifier));
-      if (b64url(new Uint8Array(digest)) !== payload.codeChallenge) {
-        return Response.json({ error: "invalid_grant", error_description: "PKCE verification failed" }, { status: 400 });
-      }
-
-      return Response.json(await issueTokens(payload.token, `${issuer}/mcp`, env.OAUTH_SECRET), { headers: { "Cache-Control": "no-store" } });
-    }
-
-    // ── MCP endpoint (stateless — each request is independent) ──
-
-    if (url.pathname === "/mcp") {
-      if (req.method === "GET" || req.method === "DELETE") {
-        // Stateless server has no persistent sessions to stream or delete
-        return new Response("Method not allowed", { status: 405 });
-      }
-
-      if (req.method !== "POST") {
-        return new Response("Method not allowed", { status: 405 });
-      }
-
-      // Read body once so we can inspect the JSON-RPC method(s)
-      const bodyText = await req.text();
-      const authRequired = needsAuth(bodyText);
-
-      let client: Nestling | null = null;
-      const bearer = extractBearerToken(req);
-      const token = bearer ? await apiTokenFromBearer(bearer, `${issuer}/mcp`, env.OAUTH_SECRET) : null;
-
-      if (authRequired) {
-        if (!token) {
-          return new Response(
-            JSON.stringify({ error: "Missing Authorization: Bearer <nestling-api-token>", hint: "Get your API token from the Nestling app: Settings → Data → API Token" }),
-            {
-              status: 401,
-              headers: {
-                "Content-Type": "application/json",
-                ...securityHeaders,
-                "WWW-Authenticate": `Bearer error="invalid_token", error_description="Missing Authorization header", resource_metadata="${resourceMetadataUrl}"`,
-              },
-            },
-          );
-        }
-
-        // Rate limiting (per-token sliding window)
-        if (isRateLimited(token)) {
-          return new Response(
-            JSON.stringify({ error: "rate_limited", message: "Too many requests. Please wait before retrying.", retryAfterSeconds: 60 }),
-            {
-              status: 429,
-              headers: {
-                "Content-Type": "application/json",
-                "Retry-After": "60",
-                ...securityHeaders,
-              },
-            },
-          );
-        }
-
-        try {
-          client = await signInLimited(token, clientIp);
-        } catch (e) {
-          if (e instanceof TooManySignInsError) {
-            return new Response(
-              JSON.stringify({ error: "rate_limited", message: "Too many failed sign-ins. Wait 10 minutes, then try again.", retryAfterSeconds: 600 }),
-              { status: 429, headers: { "Content-Type": "application/json", "Retry-After": "600", ...securityHeaders } },
-            );
-          }
-          return new Response(
-            JSON.stringify({ error: "Authentication failed. Check your Nestling API token." }),
-            {
-              status: 401,
-              headers: {
-                "Content-Type": "application/json",
-                ...securityHeaders,
-                "WWW-Authenticate": `Bearer error="invalid_token", error_description="Authentication failed", resource_metadata="${resourceMetadataUrl}"`,
-              },
-            },
-          );
-        }
-      }
-
-      // ChatGPT's connector identifies itself as "openai-mcp/<version>"
-      const chatgpt = /openai/i.test(req.headers.get("user-agent") ?? "");
-      const mcpServer = createServer(client, issuer, chatgpt);
-      const transport = new WebStandardStreamableHTTPServerTransport({
-        sessionIdGenerator: undefined, // stateless — no session tracking
-      });
-
-      await mcpServer.connect(transport);
-
-      // Reconstruct request with the consumed body
-      const reconstructed = new Request(req.url, {
-        method: req.method,
-        headers: req.headers,
-        body: bodyText,
-      });
-      return transport.handleRequest(reconstructed);
-    }
-
-    return new Response("Not Found", { status: 404 });
+  async fetch(req: Request, env: Env, ctx?: Context): Promise<Response> {
+    const res = await handleRequest(req, env);
+    const cleanup = closeRetiredClients();
+    ctx?.waitUntil(cleanup);
+    return withHeaders(res, { cors: true, security: true, hsts: true });
   },
 };
+
+async function handleRequest(req: Request, env: Env): Promise<Response> {
+  const url = new URL(req.url);
+  const issuer = `${url.protocol}//${url.host}`;
+  const resourceMetadataUrl = `${issuer}/.well-known/oauth-protected-resource/mcp`;
+  const clientIp = req.headers.get("cf-connecting-ip") ?? "unknown";
+
+  // CORS preflight
+  if (req.method === "OPTIONS") {
+    return new Response(null);
+  }
+
+  // Never encrypt or accept tokens with a missing or guessable key
+  if (!isStrongSecret(env.OAUTH_SECRET)) {
+    console.error("OAUTH_SECRET is missing or shorter than 32 characters");
+    return Response.json({ error: "server_error", error_description: "Server is not configured" }, { status: 500 });
+  }
+
+  // Health check
+  if (url.pathname === "/health") {
+    return new Response(JSON.stringify({ status: "ok" }), { headers: { "Content-Type": "application/json" } });
+  }
+
+  // Same-host icon endpoint for server metadata discovery
+  if (url.pathname === "/icon.png") {
+    let upstream: Response | null = null;
+    try {
+      upstream = await fetch(HOSTED_ICON_SOURCE_URL, {
+        headers: { Accept: "image/png,image/*;q=0.8,*/*;q=0.5" },
+      });
+    } catch {
+      // Handled below, like an error response
+    }
+
+    if (!upstream?.ok || !upstream.body) {
+      return new Response("Icon unavailable", { status: 502 });
+    }
+
+    return new Response(upstream.body, {
+      headers: {
+        "Content-Type": upstream.headers.get("content-type") ?? "image/png",
+        "Cache-Control": "public, max-age=86400",
+      },
+    });
+  }
+
+  // OpenAI plugin domain verification
+  if (url.pathname === "/.well-known/openai-apps-challenge") {
+    if (!env.OPENAI_APPS_CHALLENGE) return new Response("Not Found", { status: 404 });
+    return new Response(env.OPENAI_APPS_CHALLENGE, { headers: { "Content-Type": "text/plain;charset=utf-8", "Cache-Control": "no-store" } });
+  }
+
+  // Monochrome sidebar icons for plugin entrypoints
+  const iconMatch = url.pathname.match(/^\/icons\/([a-z-]+)\.svg$/);
+  if (iconMatch && ENTRYPOINT_ICONS[iconMatch[1]]) {
+    return new Response(ENTRYPOINT_ICONS[iconMatch[1]], {
+      headers: { "Content-Type": "image/svg+xml", "Cache-Control": "public, max-age=86400" },
+    });
+  }
+
+  // ── OAuth 2.0 endpoints ──
+
+  // Authorization server metadata
+  if (url.pathname === "/.well-known/oauth-authorization-server") {
+    return Response.json(oauthMeta(issuer), { headers: { "Cache-Control": "public, max-age=3600" } });
+  }
+
+  // Protected resource metadata (for /mcp resource)
+  if (url.pathname === "/.well-known/oauth-protected-resource" || url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+    return Response.json({
+      resource: `${issuer}/mcp`,
+      authorization_servers: [issuer],
+      bearer_methods_supported: ["header"],
+    }, { headers: { "Cache-Control": "public, max-age=3600" } });
+  }
+
+  // Dynamic client registration (RFC 7591)
+  if (url.pathname === "/oauth/register" && req.method === "POST") {
+    let body: Record<string, unknown>;
+    try { body = await req.json() as Record<string, unknown>; } catch {
+      return Response.json({ error: "invalid_client_metadata", error_description: "Body must be JSON" }, { status: 400 });
+    }
+    if (!body || typeof body !== "object") {
+      return Response.json({ error: "invalid_client_metadata", error_description: "Body must be a JSON object" }, { status: 400 });
+    }
+    const redirectUris = body.redirect_uris;
+    if (!Array.isArray(redirectUris) || redirectUris.length === 0 || redirectUris.length > 10 || !redirectUris.every(isAllowedRedirectUri)) {
+      return Response.json({ error: "invalid_redirect_uri", error_description: "redirect_uris must be a supported MCP client callback or a loopback address" }, { status: 400 });
+    }
+    const clientName = typeof body.client_name === "string" ? body.client_name.slice(0, 100) : "MCP Client";
+    return Response.json({
+      client_id: crypto.randomUUID(),
+      client_name: clientName,
+      redirect_uris: redirectUris,
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+    }, { status: 201 });
+  }
+
+  // Authorization endpoint
+  if (url.pathname === "/oauth/authorize") {
+    if (req.method === "GET") {
+      // Show login form
+      const params = {
+        client_id: url.searchParams.get("client_id") ?? "",
+        redirect_uri: url.searchParams.get("redirect_uri") ?? "",
+        state: url.searchParams.get("state") ?? undefined,
+        code_challenge: url.searchParams.get("code_challenge") ?? "",
+        code_challenge_method: url.searchParams.get("code_challenge_method") ?? "S256",
+      };
+      if (!isAllowedRedirectUri(params.redirect_uri)) {
+        return errorHTML("This app isn't allowed to connect to Nestling.");
+      }
+      if (!params.code_challenge || params.code_challenge_method !== "S256") {
+        return errorHTML("This app sent an incomplete sign-in request. Please try again from the app.");
+      }
+      return new Response(authorizeHTML(params), { headers: HTML_HEADERS });
+    }
+
+    if (req.method === "POST") {
+      // Process login form submission
+      if (!isSameOriginPost(req, issuer)) {
+        return errorHTML("This request came from another site. Please try again from the app.", 403);
+      }
+      let form: FormData;
+      try {
+        form = await req.formData();
+      } catch {
+        return errorHTML("Some details are missing. Please try again from the app.");
+      }
+      const token = formText(form, "token")?.trim();
+      const redirectUri = formText(form, "redirect_uri");
+      const state = formText(form, "state");
+      const codeChallenge = formText(form, "code_challenge");
+      const clientId = formText(form, "client_id");
+
+      if (!token || !redirectUri || !codeChallenge) {
+        return errorHTML("Some details are missing. Please try again from the app.");
+      }
+      if (!isAllowedRedirectUri(redirectUri)) {
+        return errorHTML("This app isn't allowed to connect to Nestling.");
+      }
+
+      // Validate the token by trying to sign in
+      try {
+        await signInLimited(token, clientIp, getOrCreateClient);
+      } catch (e) {
+        if (e instanceof TooManySignInsError) return errorHTML("Too many attempts. Wait 10 minutes, then try again.", 429);
+        // Show form again with error
+        const params = { client_id: clientId ?? "", redirect_uri: redirectUri, state: state ?? undefined, code_challenge: codeChallenge, code_challenge_method: "S256" };
+        return new Response(authorizeHTML(params, "That token didn't work. Check it and try again."), { headers: HTML_HEADERS });
+      }
+
+      // Create encrypted auth code
+      const code = await encryptAuthCode({
+        token,
+        codeChallenge,
+        redirectUri,
+        clientId,
+        exp: Date.now() + 5 * 60 * 1000, // 5 min expiry
+      }, env.OAUTH_SECRET);
+
+      const callback = new URL(redirectUri);
+      callback.searchParams.set("code", code);
+      if (state) callback.searchParams.set("state", state);
+      callback.searchParams.set("iss", issuer);
+
+      return Response.redirect(callback.toString(), 302);
+    }
+  }
+
+  // Token endpoint
+  if (url.pathname === "/oauth/token" && req.method === "POST") {
+    let body: Record<string, string>;
+    const ct = req.headers.get("content-type") ?? "";
+    try {
+      if (ct.includes("application/x-www-form-urlencoded")) {
+        const form = await req.formData();
+        body = Object.fromEntries(form.entries()) as Record<string, string>;
+      } else {
+        body = await req.json() as Record<string, string>;
+      }
+    } catch {
+      return Response.json({ error: "invalid_request", error_description: "Body must be form-encoded or JSON" }, { status: 400 });
+    }
+    if (!body || typeof body !== "object") {
+      return Response.json({ error: "invalid_request", error_description: "Body must be form-encoded or a JSON object" }, { status: 400 });
+    }
+
+    const { grant_type, code, code_verifier, redirect_uri, client_id } = body;
+
+    if (grant_type === "refresh_token") {
+      const apiToken = typeof body.refresh_token === "string" ? await apiTokenFromRefreshToken(body.refresh_token, `${issuer}/mcp`, env.OAUTH_SECRET) : null;
+      if (!apiToken) {
+        return Response.json({ error: "invalid_grant", error_description: "Invalid or expired refresh token" }, { status: 400 });
+      }
+      // The API token stops working when the user creates a new one; make them reconnect then.
+      try {
+        await signInLimited(apiToken, clientIp, verifyTokenFresh);
+      } catch (e) {
+        if (isTemporary(e)) {
+          // "invalid_grant" would make the app drop a good connection, so ask it to retry instead
+          return Response.json(
+            { error: "temporarily_unavailable", error_description: "Could not check your sign-in. Try again shortly." },
+            { status: 503, headers: { "Cache-Control": "no-store", "Retry-After": "60" } },
+          );
+        }
+        return Response.json({ error: "invalid_grant", error_description: "Sign in to Nestling again" }, { status: 400 });
+      }
+      return Response.json(await issueTokens(apiToken, `${issuer}/mcp`, env.OAUTH_SECRET), { headers: { "Cache-Control": "no-store" } });
+    }
+
+    if (grant_type !== "authorization_code" || !code) {
+      return Response.json({ error: "unsupported_grant_type" }, { status: 400 });
+    }
+
+    let payload: { token: string; codeChallenge: string; redirectUri: string; clientId: string | null; exp: number };
+    try {
+      payload = await decryptAuthCode(code, env.OAUTH_SECRET);
+    } catch {
+      return Response.json({ error: "invalid_grant", error_description: "Invalid or expired authorization code" }, { status: 400 });
+    }
+
+    // Check expiry
+    if (Date.now() > payload.exp) {
+      return Response.json({ error: "invalid_grant", error_description: "Authorization code expired" }, { status: 400 });
+    }
+
+    // The code must be redeemed by the same client, for the same redirect, it was issued to.
+    // Leaving a value out fails too, or the check could be skipped.
+    if ((payload.redirectUri && redirect_uri !== payload.redirectUri) || (payload.clientId && client_id !== payload.clientId)) {
+      return Response.json({ error: "invalid_grant", error_description: "Authorization code was issued to a different client" }, { status: 400 });
+    }
+
+    // Verify PKCE (mandatory — public clients have no other proof of possession)
+    if (!code_verifier) {
+      return Response.json({ error: "invalid_request", error_description: "code_verifier is required" }, { status: 400 });
+    }
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(code_verifier));
+    if (b64url(new Uint8Array(digest)) !== payload.codeChallenge) {
+      return Response.json({ error: "invalid_grant", error_description: "PKCE verification failed" }, { status: 400 });
+    }
+
+    return Response.json(await issueTokens(payload.token, `${issuer}/mcp`, env.OAUTH_SECRET), { headers: { "Cache-Control": "no-store" } });
+  }
+
+  // ── MCP endpoint (stateless — each request is independent) ──
+
+  if (url.pathname === "/mcp") {
+    if (req.method === "GET" || req.method === "DELETE") {
+      // Stateless server has no persistent sessions to stream or delete
+      return new Response("Method not allowed", { status: 405 });
+    }
+
+    if (req.method !== "POST") {
+      return new Response("Method not allowed", { status: 405 });
+    }
+
+    // Read body once so we can inspect the JSON-RPC method(s)
+    const bodyText = await req.text();
+    const authRequired = needsAuth(bodyText);
+
+    let client: Nestling | null = null;
+    const bearer = extractBearerToken(req);
+    const token = bearer ? await apiTokenFromBearer(bearer, `${issuer}/mcp`, env.OAUTH_SECRET) : null;
+
+    if (authRequired) {
+      if (!token) {
+        return new Response(
+          JSON.stringify({ error: "Missing Authorization: Bearer <nestling-api-token>", hint: "Get your API token from the Nestling app: Settings → Data → API Token" }),
+          {
+            status: 401,
+            headers: {
+              "Content-Type": "application/json",
+              "WWW-Authenticate": `Bearer error="invalid_token", error_description="Missing Authorization header", resource_metadata="${resourceMetadataUrl}"`,
+            },
+          },
+        );
+      }
+
+      // Rate limiting (per-token sliding window)
+      if (isRateLimited(token)) {
+        return new Response(
+          JSON.stringify({ error: "rate_limited", message: "Too many requests. Please wait before retrying.", retryAfterSeconds: 60 }),
+          {
+            status: 429,
+            headers: {
+              "Content-Type": "application/json",
+              "Retry-After": "60",
+            },
+          },
+        );
+      }
+
+      try {
+        client = await signInLimited(token, clientIp, getOrCreateClient);
+      } catch (e) {
+        if (e instanceof TooManySignInsError) {
+          return new Response(
+            JSON.stringify({ error: "rate_limited", message: "Too many failed sign-ins. Wait 10 minutes, then try again.", retryAfterSeconds: 600 }),
+            { status: 429, headers: { "Content-Type": "application/json", "Retry-After": "600" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ error: "Authentication failed. Check your Nestling API token." }),
+          {
+            status: 401,
+            headers: {
+              "Content-Type": "application/json",
+              "WWW-Authenticate": `Bearer error="invalid_token", error_description="Authentication failed", resource_metadata="${resourceMetadataUrl}"`,
+            },
+          },
+        );
+      }
+    }
+
+    // ChatGPT's connector identifies itself as "openai-mcp/<version>"
+    const chatgpt = /openai/i.test(req.headers.get("user-agent") ?? "");
+    const mcpServer = createServer(client, issuer, chatgpt);
+    const transport = new WebStandardStreamableHTTPServerTransport({
+      sessionIdGenerator: undefined, // stateless — no session tracking
+    });
+
+    await mcpServer.connect(transport);
+
+    // Reconstruct request with the consumed body
+    const reconstructed = new Request(req.url, {
+      method: req.method,
+      headers: req.headers,
+      body: bodyText,
+    });
+    return transport.handleRequest(reconstructed);
+  }
+
+  return new Response("Not Found", { status: 404 });
+}

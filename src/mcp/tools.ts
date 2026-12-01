@@ -1,5 +1,5 @@
 /**
- * Tools and UI resources served by the hosted Nestling MCP server (worker.ts).
+ * Tools and UI resources served by the hosted (worker.ts) and local (server.ts) MCP servers.
  * The UI tools implement the OpenAI MCP Extensions spec (sidebar + conversation
  * panel entrypoints) on top of the MCP Apps standard.
  */
@@ -60,19 +60,25 @@ function validationError(message: string, recovery: string) {
 
 type RequestMeta = Record<string, unknown> | undefined;
 
-/** Time zone for this call: explicit argument, then ChatGPT's location hint, then UTC. */
-function zoneFor(explicit: string | undefined, meta: RequestMeta): string {
-  if (explicit !== undefined) {
-    if (!isValidTimeZone(explicit)) throw validationError(`Unknown time zone: ${explicit}`, 'Use an IANA time zone such as "Europe/London".');
-    return explicit;
+/**
+ * Time zone for this call: explicit argument, then the local server's configured zone,
+ * then ChatGPT's location hint, then UTC.
+ */
+function zoneFor(explicit: string | undefined, meta: RequestMeta, configured?: string): string {
+  const chosen = explicit ?? configured;
+  if (chosen !== undefined) {
+    if (!isValidTimeZone(chosen)) {
+      throw validationError(`Unknown time zone: ${chosen}`, `${explicit === undefined ? "Set NESTLING_TIMEZONE to" : "Use"} an IANA time zone such as "Europe/London".`);
+    }
+    return chosen;
   }
   const hinted = (meta?.["openai/userLocation"] as { timezone?: unknown } | undefined)?.timezone;
   return isValidTimeZone(hinted) ? hinted : "UTC";
 }
 
-function when(value: string, tz: string, field: string): string {
+function parseWhen(value: string, field: string, timezone: string, isoInTimezone: boolean): string {
   try {
-    return parseUserDateTime(value, { timezone: tz, isoInTimezone: true });
+    return parseUserDateTime(value, { timezone, isoInTimezone });
   } catch (e) {
     throw validationError(`${field}: ${(e as Error).message}`, 'Use ISO 8601, "now", "2 hours ago", "today 3pm", or "3:30pm".');
   }
@@ -93,20 +99,12 @@ const DATETIME_DESC = 'Accepts ISO 8601 ("2026-05-07T20:00:00Z"), relative ("2 h
 
 const BabyIdSchema = z.string().uuid().describe("The baby's ID from list_babies");
 const OptionalBabyIdSchema = BabyIdSchema.optional().describe("The baby's ID from list_babies. Leave out when the account has one baby.");
-const TimeZoneSchema = z.string().max(64).optional().describe('The user\'s IANA time zone, such as "Europe/London". When left out, the host\'s location hint is used if it sends one, else UTC.');
 const DateTimeSchema = z.string().min(1).max(100);
 const DateSchema = z.string().optional().describe('Calendar date as "YYYY-MM-DD". Leave out for today.');
 const AmountMlSchema = z.number().finite().nonnegative().max(5000).describe("Amount in millilitres (max 5000)");
 const NotesSchema = z.string().max(10000).optional().describe("Optional notes (max 10,000 characters)");
-const DiaryTextSchema = z.string().max(10000).describe("The diary entry text (max 10,000 characters)");
+const DiaryTextSchema = z.string().trim().min(1).max(10000).describe("The diary entry text (max 10,000 characters)");
 const TagsSchema = z.array(z.string().max(100)).max(50).optional().describe("Optional tags (max 50 tags, each max 100 characters)");
-const RangeSchema = {
-  babyId: BabyIdSchema,
-  start: DateTimeSchema.describe(`Start of the range. ${DATETIME_DESC}`),
-  end: DateTimeSchema.describe(`End of the range. ${DATETIME_DESC}`),
-  timezone: TimeZoneSchema,
-};
-
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
 // Writes only add new entries; Nestling's API cannot edit or delete.
 const ADD_ONLY = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false } as const;
@@ -206,7 +204,7 @@ function entrypointIcon(issuer: string, name: string) {
   return [{ src: `${issuer}/icons/${name}.svg`, mimeType: "image/svg+xml", sizes: ["any"] }];
 }
 
-function patchToolList(server: McpServer, extras: Map<string, Record<string, unknown>>) {
+function patchToolList(server: McpServer, shared: Record<string, unknown>, extras: Map<string, Record<string, unknown>>) {
   // McpServer owns the tools/list handler; wrap it to add spec fields its config type lacks.
   const handlers = (server.server as unknown as { _requestHandlers: Map<string, (req: unknown, extra: unknown) => Promise<{ tools: Record<string, unknown>[] }>> })._requestHandlers;
   const original = handlers.get("tools/list");
@@ -214,7 +212,7 @@ function patchToolList(server: McpServer, extras: Map<string, Record<string, unk
   handlers.set("tools/list", async (req, extra) => {
     const result = await original(req, extra);
     for (const tool of result.tools) {
-      Object.assign(tool, { securitySchemes: OAUTH }, extras.get(tool.name as string) ?? {});
+      Object.assign(tool, shared, extras.get(tool.name as string) ?? {});
     }
     return result;
   });
@@ -227,11 +225,38 @@ export interface ToolContext {
   issuer: string;
   /** The request came from ChatGPT, which reads host-specific resource metadata. */
   chatgpt?: boolean;
+  /**
+   * Set by the local server, which has no OAuth. `timezone` applies when a call names none.
+   * As that server always has, it reads ISO times without an offset in the computer's own
+   * zone, unless the call names a zone.
+   */
+  local?: { timezone: string };
 }
 
-export function registerNestlingTools(server: McpServer, { client, issuer, chatgpt = false }: ToolContext): void {
+export function registerNestlingTools(server: McpServer, { client, issuer, chatgpt = false, local }: ToolContext): void {
   const extras = new Map<string, Record<string, unknown>>();
-  const meta = (more: Record<string, unknown> = {}) => ({ securitySchemes: OAUTH, ...more });
+  // Clients would look for OAuth endpoints the local server does not have
+  const auth = local ? {} : { securitySchemes: OAUTH };
+  const meta = (more: Record<string, unknown> = {}) => ({ ...auth, ...more });
+
+  const zone = (explicit: string | undefined, reqMeta: RequestMeta) => zoneFor(explicit, reqMeta, local?.timezone);
+  /** The zone for this call, and a reader for its times. */
+  const times = (explicit: string | undefined, reqMeta: RequestMeta) => {
+    const tz = zone(explicit, reqMeta);
+    const isoInTimezone = !local || explicit !== undefined;
+    return { tz, when: (value: string, field: string) => parseWhen(value, field, tz, isoInTimezone) };
+  };
+
+  const TimeZoneSchema = z.string().max(64).optional().describe(
+    'The user\'s IANA time zone, such as "Europe/London". ' +
+      (local ? `When left out, ${local.timezone} is used.` : "When left out, the host's location hint is used if it sends one, else UTC."),
+  );
+  const RangeSchema = {
+    babyId: BabyIdSchema,
+    start: DateTimeSchema.describe(`Start of the range. ${DATETIME_DESC}`),
+    end: DateTimeSchema.describe(`End of the range. ${DATETIME_DESC}`),
+    timezone: TimeZoneSchema,
+  };
 
   /** Run a tool body with a signed-in client and uniform error handling. */
   const run = async <T>(body: (c: Nestling) => Promise<T>): Promise<T | ReturnType<typeof fail> | ReturnType<typeof signInRequired>> => {
@@ -251,14 +276,9 @@ export function registerNestlingTools(server: McpServer, { client, issuer, chatg
 
   /** Day summary for UI tools: falls back to the first baby instead of asking. */
   const uiDay = async (c: Nestling, args: { babyId?: string; date?: string; timezone?: string }, reqMeta: RequestMeta) => {
-    const tz = zoneFor(args.timezone, reqMeta);
+    const tz = zone(args.timezone, reqMeta);
     if (args.date !== undefined && !isCalendarDate(args.date)) throw validationError(`Invalid date: ${args.date}`, 'Use "YYYY-MM-DD".');
-    let babyId = args.babyId;
-    if (!babyId) {
-      const babies = await c.babies.list();
-      babyId = babies[0]?.id;
-    }
-    return getDaySummary(c, { babyId, date: args.date, timezone: tz });
+    return getDaySummary(c, { babyId: args.babyId, date: args.date, timezone: tz, defaultToFirst: true });
   };
 
   // ── Account ──
@@ -292,9 +312,9 @@ export function registerNestlingTools(server: McpServer, { client, issuer, chatg
     _meta: meta(),
   }, async () => ok({
     // Original fields, kept for existing clients
-    tools: ["get_capabilities", "get_user", "get_profile", "list_babies", "get_baby", "get_day_summary", "show_day", "list_sleep", "list_feeds", "list_nappies", "list_diary", "create_sleep", "create_feed", "create_nappy", "create_diary"],
+    tools: ["get_capabilities", "get_user", "get_profile", "list_babies", "get_baby", "get_day_summary", "show_day", "open_dashboard", "open_quick_log", "list_sleep", "list_feeds", "list_nappies", "list_diary", "create_sleep", "create_feed", "create_nappy", "create_diary"],
     dataSources: ["babies", "sleep", "feeds", "nappies", "diary"],
-    timezone: "UTC",
+    timezone: local?.timezone ?? "UTC",
     readOnly: false,
     read: ["babies", "sleep", "feeds", "nappies", "diary", "day summaries"],
     log: ["sleep", "feeds", "nappies", "diary entries"],
@@ -329,7 +349,7 @@ export function registerNestlingTools(server: McpServer, { client, issuer, chatg
     _meta: meta({ "openai/toolInvocation/invoking": "Reading the day…", "openai/toolInvocation/invoked": "Day ready" }),
   }, async (args, extra) => run(async (c) => {
     if (args.date !== undefined && !isCalendarDate(args.date)) throw validationError(`Invalid date: ${args.date}`, 'Use "YYYY-MM-DD".');
-    const summary = await getDaySummary(c, { babyId: args.babyId, date: args.date, timezone: zoneFor(args.timezone, extra._meta) });
+    const summary = await getDaySummary(c, { babyId: args.babyId, date: args.date, timezone: zone(args.timezone, extra._meta) });
     return daySummaryResult(summary);
   }));
 
@@ -342,8 +362,8 @@ export function registerNestlingTools(server: McpServer, { client, issuer, chatg
       annotations: READ_ONLY,
       _meta: meta(),
     }, async ({ babyId, start, end, timezone }, extra) => run(async (c) => {
-      const tz = zoneFor(timezone, extra._meta);
-      return ok(await read(c, babyId, new Date(when(start, tz, "start")), new Date(when(end, tz, "end"))));
+      const { when } = times(timezone, extra._meta);
+      return ok(await read(c, babyId, new Date(when(start, "start")), new Date(when(end, "end"))));
     }));
 
   listTool("list_sleep", "List sleep", "List a baby's sleep sessions that started within a time range, with start, end and length in minutes. Use this for sleep across several days or exact sleep times. For one day's totals, prefer get_day_summary.", (c, id, s, e) => c.sleep.list(id, { start: s, end: e }));
@@ -361,9 +381,9 @@ export function registerNestlingTools(server: McpServer, { client, issuer, chatg
     annotations: ADD_ONLY,
     _meta: meta({ "openai/toolInvocation/invoking": "Logging sleep…", "openai/toolInvocation/invoked": "Sleep logged" }),
   }, async ({ babyId, start, end, notes, timezone }, extra) => run(async (c) => {
-    const tz = zoneFor(timezone, extra._meta);
-    const startAt = when(start, tz, "start");
-    const id = await c.sleep.create(babyId, { start: startAt, end: when(end, tz, "end"), notes });
+    const { tz, when } = times(timezone, extra._meta);
+    const startAt = when(start, "start");
+    const id = await c.sleep.create(babyId, { start: startAt, end: when(end, "end"), notes });
     return logged(id, "Sleep session created", startAt, tz);
   }));
 
@@ -384,8 +404,8 @@ export function registerNestlingTools(server: McpServer, { client, issuer, chatg
     annotations: ADD_ONLY,
     _meta: meta({ "openai/toolInvocation/invoking": "Logging feed…", "openai/toolInvocation/invoked": "Feed logged" }),
   }, async ({ babyId, timestamp, type, durationSeconds, amountMl, side, notes, timezone }, extra) => run(async (c) => {
-    const tz = zoneFor(timezone, extra._meta);
-    const at = when(timestamp, tz, "timestamp");
+    const { tz, when } = times(timezone, extra._meta);
+    const at = when(timestamp, "timestamp");
     const id = await c.feed.create(babyId, { timestamp: at, type, durationSeconds, amountMl, side, notes });
     return logged(id, "Feed entry created", at, tz);
   }));
@@ -398,8 +418,8 @@ export function registerNestlingTools(server: McpServer, { client, issuer, chatg
     annotations: ADD_ONLY,
     _meta: meta({ "openai/toolInvocation/invoking": "Logging nappy…", "openai/toolInvocation/invoked": "Nappy logged" }),
   }, async ({ babyId, timestamp, type, notes, timezone }, extra) => run(async (c) => {
-    const tz = zoneFor(timezone, extra._meta);
-    const at = when(timestamp, tz, "timestamp");
+    const { tz, when } = times(timezone, extra._meta);
+    const at = when(timestamp, "timestamp");
     const id = await c.nappies.create(babyId, { timestamp: at, type, notes });
     return logged(id, "Nappy entry created", at, tz);
   }));
@@ -412,8 +432,8 @@ export function registerNestlingTools(server: McpServer, { client, issuer, chatg
     annotations: ADD_ONLY,
     _meta: meta({ "openai/toolInvocation/invoking": "Saving to the diary…", "openai/toolInvocation/invoked": "Diary entry added" }),
   }, async ({ babyId, timestamp, text, tags, timezone }, extra) => run(async (c) => {
-    const tz = zoneFor(timezone, extra._meta);
-    const at = when(timestamp, tz, "timestamp");
+    const { tz, when } = times(timezone, extra._meta);
+    const at = when(timestamp, "timestamp");
     const id = await c.diary.create(babyId, { timestamp: at, text, tags });
     return logged(id, "Diary entry created", at, tz);
   }));
@@ -469,7 +489,7 @@ export function registerNestlingTools(server: McpServer, { client, issuer, chatg
   }, async (args, extra) => run(async (c) => daySummaryResult(await uiDay(c, args, extra._meta))));
   extras.set("open_quick_log", { icons: entrypointIcon(issuer, "quick-log") });
 
-  patchToolList(server, extras);
+  patchToolList(server, auth, extras);
 }
 
 /** Monochrome 20×20 sidebar icons (currentColor, 1.33px strokes) per the OpenAI icon guidelines. */
