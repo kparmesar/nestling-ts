@@ -4,19 +4,9 @@ import type { FeedSide, FeedType, NappyType } from "../types.js";
 import { NestlingError } from "../types.js";
 import { parseUserDateTime } from "../parseDateTime.js";
 import { ageString, checkTimeZone, createEscapeFilter, parseArgs, parseDays, parseTags } from "./helpers.js";
-import * as fs from "fs";
-import * as path from "path";
-import * as os from "os";
+import { configFile, loadConfig, saveConfig, type Config } from "./config.js";
 
 // ── Config file ──
-
-const CONFIG_DIR = path.join(os.homedir(), ".config", "nestling");
-const CONFIG_FILE = path.join(CONFIG_DIR, "config.json");
-
-interface Config {
-  apiToken: string;
-  timezone?: string;
-}
 
 const FEED_TYPES = ["Breastfeeding", "Bottle", "Solids", "Expressing"] as const;
 const FEED_SIDES = ["Left", "Right", "Both"] as const;
@@ -84,47 +74,11 @@ async function askHiddenLine(question: string): Promise<string> {
   });
 }
 
-function isConfig(value: unknown): value is Config {
-  if (!value || typeof value !== "object") {
-    return false;
-  }
-
-  const candidate = value as Partial<Config & { refreshToken?: string }>;
-  return (
-    (typeof candidate.apiToken === "string" || typeof candidate.refreshToken === "string") &&
-    (candidate.timezone === undefined || typeof candidate.timezone === "string")
-  );
-}
-
-/** The config file, read once per run. Undefined until then. */
-let savedConfig: Config | null | undefined;
-
-function loadConfig(): Config | null {
-  if (savedConfig === undefined) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf-8"));
-      savedConfig = isConfig(parsed) ? parsed : null;
-    } catch {
-      savedConfig = null;
-    }
-  }
-  return savedConfig;
-}
-
 /** Time zone from --tz, which overrides the environment and the config file */
 let timeZoneOption: string | undefined;
 
 function getTimeZone(): string | undefined {
   return timeZoneOption ?? process.env.NESTLING_TIMEZONE ?? loadConfig()?.timezone;
-}
-
-function saveConfig(config: Config): void {
-  fs.mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2) + "\n", {
-    mode: 0o600,
-  });
-  fs.chmodSync(CONFIG_FILE, 0o600);
-  savedConfig = config;
 }
 
 function getConfig(): Config {
@@ -239,7 +193,7 @@ async function cmdLogin(): Promise<void> {
     });
 
     console.log(`\n✓ Authenticated as ${user.email}! Found ${babies.length} child(ren).`);
-    console.log(`  Config saved to ${CONFIG_FILE}`);
+    console.log(`  Config saved to ${configFile()}`);
   } catch (err) {
     console.error(
       `\n✗ Authentication failed: ${err instanceof Error ? err.message : err}`,

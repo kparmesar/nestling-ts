@@ -2,13 +2,27 @@ import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 
 const SUPABASE_URL = "https://qfpmkjoyxoizztghpalf.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_ff_weK7w5-LCnovg6snqXQ_lG3Je_28";
-const API_TOKEN = process.env.NESTLING_API_TOKEN!;
 
 function decodeApiToken(token: string): { email: string; password: string } {
   const decoded = atob(token);
   const idx = decoded.indexOf("\n");
   if (idx === -1) throw new Error("Invalid API token format");
   return { email: decoded.substring(0, idx), password: decoded.substring(idx + 1) };
+}
+
+// Refresh timers stop while Lambda is frozen, so getClient() checks expiry itself instead
+function defaultClientFactory(): SupabaseClient {
+  return createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    auth: { autoRefreshToken: false, persistSession: false },
+  });
+}
+
+let clientFactory: () => SupabaseClient = defaultClientFactory;
+
+/** Tests only: use another Supabase client, and forget the signed-in session. */
+export function setClientFactoryForTests(factory?: () => SupabaseClient): void {
+  clientFactory = factory ?? defaultClientFactory;
+  session = null;
 }
 
 /** Signed-in client, kept between invocations. Set only after sign-in works. */
@@ -23,11 +37,10 @@ export async function getClient(): Promise<SupabaseClient> {
   if (session && session.expiresAt - now > EXPIRY_MARGIN_S) return session.client;
   session = null;
 
-  const { email, password } = decodeApiToken(API_TOKEN);
-  // Refresh timers stop while Lambda is frozen, so the check above replaces them
-  const client = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-    auth: { autoRefreshToken: false, persistSession: false },
-  });
+  const token = process.env.NESTLING_API_TOKEN;
+  if (!token) throw new Error("NESTLING_API_TOKEN is not set");
+  const { email, password } = decodeApiToken(token);
+  const client = clientFactory();
   const { data, error } = await client.auth.signInWithPassword({ email, password });
   if (error || !data.session) throw new Error(`Auth failed: ${error?.message ?? "no session"}`);
 
@@ -48,25 +61,31 @@ function parseEntryData(data: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
 
-export async function getBabyId(): Promise<string> {
+async function firstBaby(): Promise<{ id: string; name: string } | null> {
   const client = await getClient();
   const { data, error } = await client
     .from("babies")
     .select("id, nickname")
     .order("created_at", { ascending: true })
     .limit(1);
-  if (error || !data?.length) throw new Error("No babies found on this account.");
-  return data[0].id;
+  if (error || !data?.length) return null;
+  const nickname = data[0].nickname;
+  return { id: data[0].id, name: typeof nickname === "string" && nickname.trim() ? nickname : "your baby" };
+}
+
+/** The first baby on the account, with a name to speak. One query gives both. */
+export async function getBaby(): Promise<{ id: string; name: string }> {
+  const baby = await firstBaby();
+  if (!baby) throw new Error("No babies found on this account.");
+  return baby;
+}
+
+export async function getBabyId(): Promise<string> {
+  return (await getBaby()).id;
 }
 
 export async function getBabyName(): Promise<string> {
-  const client = await getClient();
-  const { data } = await client
-    .from("babies")
-    .select("nickname")
-    .order("created_at", { ascending: true })
-    .limit(1);
-  return data?.[0]?.nickname ?? "your baby";
+  return (await firstBaby())?.name ?? "your baby";
 }
 
 export async function insertEntry(

@@ -425,18 +425,59 @@ function withHeaders(res: Response, { cors = false, security = false, hsts = fal
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
+// ── Single-use authorization codes ──
+
+const AUTH_CODE_GUARD_MAX = 5000;
+const AUTH_CODE_FALLBACK_TTL_MS = 5 * 60 * 1000;
+
+/**
+ * Remembers redeemed authorization codes so a code works only once.
+ * Best effort: the memory lives in one isolate, and Workers run many isolates,
+ * so this is not a global guarantee. PKCE and the short code lifetime still apply.
+ * Holds at most `max` entries; the oldest go first (Map keeps insertion order).
+ */
+export class UsedCodeGuard {
+  private used = new Map<string, number>();
+  constructor(private max = AUTH_CODE_GUARD_MAX) {}
+
+  get size(): number { return this.used.size; }
+  clear(): void { this.used.clear(); }
+
+  private evict(now: number): void {
+    for (const [key, expiresAt] of this.used) if (expiresAt <= now) this.used.delete(key);
+    while (this.used.size >= this.max) {
+      const oldest = this.used.keys().next();
+      if (oldest.done) break;
+      this.used.delete(oldest.value);
+    }
+  }
+
+  /** True when the code was already used. Otherwise records it and returns false. */
+  consume(key: string, expiresAt: number, now = Date.now()): boolean {
+    this.evict(now);
+    const seen = this.used.get(key);
+    if (seen !== undefined && seen > now) return true;
+    this.used.delete(key);
+    this.used.set(key, expiresAt);
+    return false;
+  }
+}
+
+const usedAuthCodes = new UsedCodeGuard();
+export const __usedAuthCodesForTests = usedAuthCodes;
+
 // ── Worker fetch handler ──
 
 export default {
   async fetch(req: Request, env: Env, ctx?: Context): Promise<Response> {
-    const res = await handleRequest(req, env);
+    const res = await handleRequest(req, env, ctx);
     const cleanup = closeRetiredClients();
     ctx?.waitUntil(cleanup);
     return withHeaders(res, { cors: true, security: true, hsts: true });
   },
 };
 
-async function handleRequest(req: Request, env: Env): Promise<Response> {
+async function handleRequest(req: Request, env: Env, ctx?: Context): Promise<Response> {
   const url = new URL(req.url);
   const issuer = `${url.protocol}//${url.host}`;
   const resourceMetadataUrl = `${issuer}/.well-known/oauth-protected-resource/mcp`;
@@ -460,6 +501,18 @@ async function handleRequest(req: Request, env: Env): Promise<Response> {
 
   // Same-host icon endpoint for server metadata discovery
   if (url.pathname === "/icon.png") {
+    // Cloudflare's edge cache; absent outside Workers (for example in tests)
+    const cache = (globalThis as { caches?: { default?: Cache } }).caches?.default;
+    const cacheKey = new Request(`${issuer}/icon.png`, { method: "GET" });
+    if (cache) {
+      try {
+        const hit = await cache.match(cacheKey);
+        if (hit) return hit;
+      } catch {
+        // A cache failure must not break the icon
+      }
+    }
+
     let upstream: Response | null = null;
     try {
       upstream = await fetch(HOSTED_ICON_SOURCE_URL, {
@@ -473,12 +526,18 @@ async function handleRequest(req: Request, env: Env): Promise<Response> {
       return new Response("Icon unavailable", { status: 502 });
     }
 
-    return new Response(upstream.body, {
+    const response = new Response(upstream.body, {
       headers: {
         "Content-Type": upstream.headers.get("content-type") ?? "image/png",
         "Cache-Control": "public, max-age=86400",
       },
     });
+    if (cache) {
+      const put = cache.put(cacheKey, response.clone()).catch(() => {});
+      if (ctx) ctx.waitUntil(put);
+      else await put;
+    }
+    return response;
   }
 
   // OpenAI plugin domain verification
@@ -677,6 +736,13 @@ async function handleRequest(req: Request, env: Env): Promise<Response> {
     const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(code_verifier));
     if (b64url(new Uint8Array(digest)) !== payload.codeChallenge) {
       return Response.json({ error: "invalid_grant", error_description: "PKCE verification failed" }, { status: 400 });
+    }
+
+    // Everything checked out: record the code now, so a bad attempt cannot burn a good code
+    const codeHash = b64url(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(code))));
+    const expiresAt = Number.isFinite(payload.exp) ? payload.exp : Date.now() + AUTH_CODE_FALLBACK_TTL_MS;
+    if (usedAuthCodes.consume(codeHash, expiresAt)) {
+      return Response.json({ error: "invalid_grant", error_description: "Authorization code was already used" }, { status: 400 });
     }
 
     return Response.json(await issueTokens(payload.token, `${issuer}/mcp`, env.OAUTH_SECRET), { headers: { "Cache-Control": "no-store" } });

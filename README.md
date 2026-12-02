@@ -397,8 +397,8 @@ Both **nappy/diaper** and **wee/pee** are accepted.
 
 ```bash
 cd alexa
-npm install
-npm run build
+npm ci
+npm run package   # builds, then stages only the compiled code and runtime packages in build/
 sam build
 sam deploy --guided
 ```
@@ -409,6 +409,7 @@ SAM will prompt for:
 |---|---|---|
 | `NestlingApiToken` | API token from the app | (base64 string) |
 | `Timezone` | IANA timezone for spoken times | `Europe/London` |
+| `AlexaSkillId` | Optional. Your skill ID, so only your skill can call the function | `amzn1.ask.skill...` |
 
 After the stack deploys, copy the **Lambda ARN** from the outputs.
 
@@ -427,7 +428,7 @@ After the stack deploys, copy the **Lambda ARN** from the outputs.
 After code changes or a new API token:
 
 ```bash
-cd alexa && npm run build && sam build && sam deploy
+cd alexa && npm run package && sam build && sam deploy
 ```
 
 #### Security

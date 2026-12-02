@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } f
 import { Nestling } from "../client.js";
 import { AuthenticationError } from "../types.js";
 import { b64url, b64urlDecode, decryptAuthCode, encryptAuthCode } from "./crypto.js";
-import worker from "./worker.js";
+import worker, { UsedCodeGuard, __usedAuthCodesForTests } from "./worker.js";
 
 const ORIGIN = "https://mcp.example.com";
 const env = { OAUTH_SECRET: "s".repeat(32) };
@@ -193,6 +193,24 @@ describe("POST /oauth/token with a code", () => {
     expect((await redeem(noClient)).status).toBe(200);
   });
 
+  test("a code works only once", async () => {
+    const params = full(await newCode());
+    expect((await redeem(params)).status).toBe(200);
+    const second = await redeem(params);
+    expect(second.status).toBe(400);
+    expect(await second.json()).toMatchObject({ error: "invalid_grant" });
+  });
+
+  test("a failed attempt does not burn a good code", async () => {
+    __usedAuthCodesForTests.clear();
+    const good = full(await newCode());
+    expect((await redeem({ ...good, code_verifier: "w".repeat(43) })).status).toBe(400);
+    expect((await redeem({ ...good, client_id: "other" })).status).toBe(400);
+    expect(__usedAuthCodesForTests.size).toBe(0);
+    expect((await redeem(good)).status).toBe(200);
+    expect(__usedAuthCodesForTests.size).toBe(1);
+  });
+
   test("a JSON body that is not an object returns 400", async () => {
     const res = await call("/oauth/token", { method: "POST", headers: { "Content-Type": "application/json" }, body: "null" });
     expect(res.status).toBe(400);
@@ -263,5 +281,67 @@ describe("b64url", () => {
 
   test("uses the URL-safe alphabet without padding", () => {
     expect(b64url(new Uint8Array([251, 255, 254, 0]))).toBe("-__-AA");
+  });
+});
+
+describe("UsedCodeGuard", () => {
+  test("stays within its limit and drops expired entries first", () => {
+    const guard = new UsedCodeGuard(5000);
+    for (let i = 0; i < 6000; i++) expect(guard.consume(`c${i}`, 1_000_000, 0)).toBe(false);
+    expect(guard.size).toBeLessThanOrEqual(5000);
+    expect(guard.consume("c5999", 1_000_000, 0)).toBe(true);
+    expect(guard.consume("c0", 1_000_000, 0)).toBe(false); // oldest was dropped
+
+    const small = new UsedCodeGuard(10);
+    for (let i = 0; i < 5; i++) small.consume(`old${i}`, 100, 0);
+    for (let i = 0; i < 5; i++) small.consume(`new${i}`, 10_000, 0);
+    small.consume("later", 20_000, 500); // old ones expired, not the new ones
+    expect(small.size).toBe(6);
+    expect(small.consume("new0", 10_000, 500)).toBe(true);
+    expect(small.consume("old0", 20_000, 500)).toBe(false);
+  });
+});
+
+describe("GET /icon.png caching", () => {
+  const png = () => new Response(new Uint8Array([137, 80, 78, 71]), { headers: { "content-type": "image/png" } });
+
+  test("works without a cache and sets Cache-Control", async () => {
+    expect((globalThis as { caches?: unknown }).caches).toBeUndefined();
+    const fetchSpy = spyOn(globalThis, "fetch").mockResolvedValue(png());
+    const res = await call("/icon.png");
+    fetchSpy.mockRestore();
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/png");
+    expect(res.headers.get("cache-control")).toBe("public, max-age=86400");
+    expect((await res.arrayBuffer()).byteLength).toBe(4);
+  });
+
+  test("serves a cache hit and stores a miss under the URL without its query", async () => {
+    const stored = new Map<string, Response>();
+    const fake = {
+      default: {
+        match: async (r: Request) => stored.get(r.url)?.clone(),
+        put: async (r: Request, res: Response) => { stored.set(r.url, res); },
+      },
+    };
+    (globalThis as { caches?: unknown }).caches = fake;
+    const waits: Promise<unknown>[] = [];
+    const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async () => png()) as unknown as typeof fetch);
+    try {
+      const miss = await worker.fetch(new Request(ORIGIN + "/icon.png?x=1"), env, { waitUntil: (p) => { waits.push(p); } });
+      await Promise.all(waits);
+      expect(miss.status).toBe(200);
+      expect((await miss.arrayBuffer()).byteLength).toBe(4);
+      expect([...stored.keys()]).toEqual([ORIGIN + "/icon.png"]);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+      const hit = await call("/icon.png?y=2");
+      expect(hit.status).toBe(200);
+      expect(hit.headers.get("cache-control")).toBe("public, max-age=86400");
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      fetchSpy.mockRestore();
+      delete (globalThis as { caches?: unknown }).caches;
+    }
   });
 });

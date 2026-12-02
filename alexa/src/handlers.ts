@@ -1,7 +1,7 @@
 import type { HandlerInput, RequestHandler } from "ask-sdk-core";
 import type { Response } from "ask-sdk-model";
-import { getBabyId, getBabyName, insertEntry, updateEntry, findActiveEntry, getLastEntry } from "./supabase.js";
-import { bottleMl, normalizeNappyType, normalizeSide, spokenSide } from "./normalize.js";
+import { getBaby, getBabyId, getBabyName, insertEntry, updateEntry, findActiveEntry, getLastEntry } from "./supabase.js";
+import { bottleMl, normalizeNappyType, normalizeSide, spokenNappyType, spokenSide } from "./normalize.js";
 import { escapeSsml } from "./ssml.js";
 import { addPause, minutesAgo, sleepResult, spokenDuration, spokenTime } from "./time.js";
 
@@ -144,17 +144,16 @@ export const LogNappyHandler: RequestHandler = {
   },
   async handle(input) {
     const type = normalizeNappyType(slot(input, "nappyType"));
-    const spoken = type === "Both" ? "wet and dirty" : type.toLowerCase();
-    const babyId = await getBabyId();
+    const spoken = spokenNappyType(type);
+    const { id: babyId, name } = await getBaby();
     const now = new Date().toISOString();
 
     await insertEntry(babyId, "nappy", {
       type,
       timestamp: now,
-      source: "alexa",
+      source: "manual",
       notes: "Alexa",
     });
-    const name = await getBabyName();
     return input.responseBuilder
       .speak(`Logged ${spoken} nappy for ${escapeSsml(name)}.`)
       .getResponse();
@@ -186,7 +185,7 @@ export const StartNursingHandler: RequestHandler = {
       duration: null,
       amount: null,
       side,
-      source: "alexa",
+      source: "timer",
       isActive: true,
       notes: "Alexa",
     });
@@ -230,7 +229,7 @@ export const StopNursingHandler: RequestHandler = {
     return req.type === "IntentRequest" && req.intent.name === "StopNursingIntent";
   },
   async handle(input) {
-    const babyId = await getBabyId();
+    const { id: babyId, name } = await getBaby();
     const active = await findActiveEntry(babyId, "feed");
     if (!active) {
       return input.responseBuilder.speak("No nursing session is active.").getResponse();
@@ -238,13 +237,13 @@ export const StopNursingHandler: RequestHandler = {
     const start = active.data.timestamp as string;
     const side = normalizeSide(active.data.side as string | undefined);
     const end = new Date().toISOString();
-    const durationSeconds = (new Date(end).getTime() - new Date(start).getTime()) / 1000;
+    const durationSeconds = Math.max(0, (new Date(end).getTime() - new Date(start).getTime()) / 1000);
     await updateEntry(active.id, {
       ...active.data,
+      source: "timer", // timers started by older versions have "alexa"
       duration: Math.round(durationSeconds),
       isActive: false,
     });
-    const name = await getBabyName();
     return input.responseBuilder
       .speak(`Logged ${spokenDuration(durationSeconds)} breastfeed on ${spokenSide(side)} for ${escapeSsml(name)}.`)
       .getResponse();
@@ -269,7 +268,7 @@ export const LogBottleHandler: RequestHandler = {
         .getResponse();
     }
 
-    const babyId = await getBabyId();
+    const { id: babyId, name } = await getBaby();
     const now = new Date().toISOString();
 
     await insertEntry(babyId, "feed", {
@@ -278,10 +277,9 @@ export const LogBottleHandler: RequestHandler = {
       timestamp: now,
       duration: null,
       side: null,
-      source: "alexa",
+      source: "manual",
       notes: "Alexa",
     });
-    const name = await getBabyName();
     const amountPhrase = amountMl ? `${amountMl} ml bottle` : "bottle feed";
     return input.responseBuilder
       .speak(`Logged ${amountPhrase} for ${escapeSsml(name)}.`)
@@ -300,7 +298,7 @@ export const LogSolidsHandler: RequestHandler = {
   },
   async handle(input) {
     const food = slot(input, "food") ?? "solids";
-    const babyId = await getBabyId();
+    const { id: babyId, name } = await getBaby();
     const now = new Date().toISOString();
 
     await insertEntry(babyId, "feed", {
@@ -309,10 +307,9 @@ export const LogSolidsHandler: RequestHandler = {
       duration: null,
       side: null,
       timestamp: now,
-      source: "alexa",
+      source: "manual",
       notes: `Alexa: ${food}`,
     });
-    const name = await getBabyName();
     return input.responseBuilder
       .speak(`Logged ${escapeSsml(food)} for ${escapeSsml(name)}.`)
       .getResponse();
@@ -366,9 +363,9 @@ export const LastNappyHandler: RequestHandler = {
     const entry = await getLastEntry(babyId, "nappy");
     if (!entry) return input.responseBuilder.speak("No nappy entries found.").getResponse();
     const ts = (entry._timestamp ?? entry.timestamp) as string;
-    const nappyType = (entry.type as string) ?? "nappy";
+    const nappyType = spokenNappyType(normalizeNappyType(entry.type as string | undefined));
     return input.responseBuilder
-      .speak(`Last nappy was ${escapeSsml(nappyType)}, ${minutesAgo(ts)}.`)
+      .speak(`Last nappy was ${nappyType}, ${minutesAgo(ts)}.`)
       .getResponse();
   },
 };

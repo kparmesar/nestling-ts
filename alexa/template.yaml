@@ -22,7 +22,7 @@ Conditions:
 Globals:
   Function:
     Timeout: 10
-    Runtime: nodejs20.x
+    Runtime: nodejs22.x
     Architectures:
       - arm64
 
@@ -30,7 +30,8 @@ Resources:
   NestlingAlexaFunction:
     Type: AWS::Serverless::Function
     Properties:
-      CodeUri: .
+      # Staged by `npm run package`: compiled JavaScript and production dependencies only
+      CodeUri: build/
       Handler: dist/index.handler
       MemorySize: 256
       Environment:

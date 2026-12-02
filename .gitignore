@@ -4,3 +4,5 @@ dist/
 *.tgz
 dist-worker/
 .wrangler/
+alexa/build/
+.aws-sam/

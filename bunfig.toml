@@ -1,0 +1,3 @@
+# The Alexa skill in alexa/ has its own Node.js tests (npm test there)
+[test]
+root = "./src"

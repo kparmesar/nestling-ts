@@ -36,6 +36,11 @@ export function normalizeSide(spoken: string | undefined): Side {
   }
 }
 
+/** "wet", "dirty" or "wet and dirty" */
+export function spokenNappyType(type: NappyType): string {
+  return type === "Both" ? "wet and dirty" : type.toLowerCase();
+}
+
 /** "left side", "right side" or "both sides" */
 export function spokenSide(side: Side): string {
   return side === "Both" ? "both sides" : `${side.toLowerCase()} side`;

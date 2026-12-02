@@ -4,10 +4,18 @@
   "description": "Alexa skill for the Nestling baby tracking app",
   "type": "module",
   "main": "dist/index.js",
+  "files": [
+    "dist/**/*.js"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
-    "build": "tsc",
-    "test": "node --experimental-vm-modules node_modules/.bin/jest",
-    "lint": "tsc --noEmit"
+    "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
+    "build": "npm run clean && tsc",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "lint": "tsc --noEmit",
+    "package": "npm run build && node scripts/package.mjs"
   },
   "license": "MIT",
   "dependencies": {
