@@ -9,14 +9,19 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { Nestling } from "../client.js";
 import { AuthenticationError } from "../types.js";
 import { b64url, decryptAuthCode, encryptAuthCode, isStrongSecret } from "./crypto.js";
+import { handleScopedApi, isScopedKey, UpstreamError, verifyScopedKey, type ScopedEnv, type VerifiedKey } from "./scopedApi.js";
 import { ENTRYPOINT_ICONS, registerNestlingTools, SERVER_VERSION } from "./tools.js";
 
 // ── Types ──
 
-interface Env {
+interface Env extends ScopedEnv {
   OAUTH_SECRET: string;
   /** Domain-verification token from the OpenAI Platform plugin dashboard */
   OPENAI_APPS_CHALLENGE?: string;
+  /** Service role key for scoped API keys (`nst_live_…`) and the /v1 proxy */
+  SUPABASE_SERVICE_ROLE_KEY?: string;
+  /** Defaults to the Nestling Supabase project */
+  SUPABASE_URL?: string;
 }
 
 // ── Client cache (persists within isolate lifetime, with TTL) ──
@@ -295,11 +300,11 @@ input[type=password]::placeholder{color:#a8a29e}
 <span>Nestling</span>
 </div>
 <h1>Connect your account</h1>
-<p class="subtitle">Paste your API token to give <b>${destination}</b> access to your baby's data. Only continue if you started this from that app.</p>
+<p class="subtitle">Paste your API key to give <b>${destination}</b> access to your baby's data. Only continue if you started this from that app.</p>
 <form method="POST" action="/oauth/authorize">
 ${hidden}
-${error ? `<div class="error">${escapeHTML(error)}</div>\n` : ""}<label for="token">API Token</label>
-<input type="password" id="token" name="token" placeholder="Paste your Nestling API token" required autocomplete="off">
+${error ? `<div class="error">${escapeHTML(error)}</div>\n` : ""}<label for="token">API key</label>
+<input type="password" id="token" name="token" placeholder="Paste your Nestling API key or token" required autocomplete="off">
 <button class="btn" type="submit">Connect</button>
 </form>
 <p class="hint">Open the Nestling app → <b>Settings → Data → API Token</b></p>
@@ -370,6 +375,31 @@ async function verifyTokenFresh(token: string): Promise<void> {
   await closeQuietly(c);
 }
 
+// ── Scoped API keys (nst_live_…) ──
+// Checked against the database on every sign-in, refresh and MCP request, so a revoked
+// key stops working at once. They never reach Supabase Auth or the sign-in limiter.
+
+type ScopedCheck = { ok: true; record: VerifiedKey } | { ok: false; temporary: boolean };
+
+async function checkScopedKey(key: string, env: Env, ctx?: Context): Promise<ScopedCheck> {
+  try {
+    const record = await verifyScopedKey(key, env, ctx);
+    return record ? { ok: true, record } : { ok: false, temporary: false };
+  } catch (e) {
+    if (!(e instanceof UpstreamError)) console.error("Scoped key check failed:", e instanceof Error ? e.message : "unknown");
+    return { ok: false, temporary: true };
+  }
+}
+
+/** A client whose /v1 calls run in this isolate, with the key already checked. */
+function scopedClient(key: string, record: VerifiedKey, issuer: string, env: Env, ctx?: Context): Nestling {
+  return Nestling.fromToken(key, {
+    apiBaseUrl: issuer,
+    fetch: async (input, init) =>
+      handleScopedApi(new Request(input, init), env, { ctx, isRateLimited, preverified: { key, record } }),
+  });
+}
+
 function extractBearerToken(req: Request): string | null {
   const auth = req.headers.get("authorization");
   if (!auth) return null;
@@ -400,7 +430,7 @@ function formText(form: FormData, name: string): string | null {
 // Authentication is enforced via Bearer tokens, not origin checks.
 const corsHeaders: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version",
   "Access-Control-Expose-Headers": "Mcp-Session-Id",
 };
@@ -497,6 +527,11 @@ async function handleRequest(req: Request, env: Env, ctx?: Context): Promise<Res
   // Health check
   if (url.pathname === "/health") {
     return new Response(JSON.stringify({ status: "ok" }), { headers: { "Content-Type": "application/json" } });
+  }
+
+  // Scoped API keys and the read/create data proxy
+  if (url.pathname === "/v1" || url.pathname.startsWith("/v1/")) {
+    return handleScopedApi(req, env, { ctx, isRateLimited, clientIp });
   }
 
   // Same-host icon endpoint for server metadata discovery
@@ -638,14 +673,24 @@ async function handleRequest(req: Request, env: Env, ctx?: Context): Promise<Res
         return errorHTML("This app isn't allowed to connect to Nestling.");
       }
 
-      // Validate the token by trying to sign in
-      try {
-        await signInLimited(token, clientIp, getOrCreateClient);
-      } catch (e) {
-        if (e instanceof TooManySignInsError) return errorHTML("Too many attempts. Wait 10 minutes, then try again.", 429);
-        // Show form again with error
-        const params = { client_id: clientId ?? "", redirect_uri: redirectUri, state: state ?? undefined, code_challenge: codeChallenge, code_challenge_method: "S256" };
-        return new Response(authorizeHTML(params, "That token didn't work. Check it and try again."), { headers: HTML_HEADERS });
+      const formParams = { client_id: clientId ?? "", redirect_uri: redirectUri, state: state ?? undefined, code_challenge: codeChallenge, code_challenge_method: "S256" };
+      if (isScopedKey(token)) {
+        // A scoped key is checked against the database; it is not a password, so no sign-in
+        if (isRateLimited(`authorize:${clientIp}`)) return errorHTML("Too many attempts. Wait a minute, then try again.", 429);
+        const check = await checkScopedKey(token, env, ctx);
+        if (!check.ok) {
+          const message = check.temporary ? "We couldn't check your key just now. Try again in a minute." : "That key didn't work. Check it and try again.";
+          return new Response(authorizeHTML(formParams, message), { status: check.temporary ? 503 : 200, headers: HTML_HEADERS });
+        }
+      } else {
+        // Validate the token by trying to sign in
+        try {
+          await signInLimited(token, clientIp, getOrCreateClient);
+        } catch (e) {
+          if (e instanceof TooManySignInsError) return errorHTML("Too many attempts. Wait 10 minutes, then try again.", 429);
+          // Show form again with error
+          return new Response(authorizeHTML(formParams, "That token didn't work. Check it and try again."), { headers: HTML_HEADERS });
+        }
       }
 
       // Create encrypted auth code
@@ -691,18 +736,23 @@ async function handleRequest(req: Request, env: Env, ctx?: Context): Promise<Res
       if (!apiToken) {
         return Response.json({ error: "invalid_grant", error_description: "Invalid or expired refresh token" }, { status: 400 });
       }
-      // The API token stops working when the user creates a new one; make them reconnect then.
-      try {
-        await signInLimited(apiToken, clientIp, verifyTokenFresh);
-      } catch (e) {
-        if (isTemporary(e)) {
-          // "invalid_grant" would make the app drop a good connection, so ask it to retry instead
-          return Response.json(
-            { error: "temporarily_unavailable", error_description: "Could not check your sign-in. Try again shortly." },
-            { status: 503, headers: { "Cache-Control": "no-store", "Retry-After": "60" } },
-          );
+      // "invalid_grant" would make the app drop a good connection, so an outage asks it to retry instead
+      const retryLater = () => Response.json(
+        { error: "temporarily_unavailable", error_description: "Could not check your sign-in. Try again shortly." },
+        { status: 503, headers: { "Cache-Control": "no-store", "Retry-After": "60" } },
+      );
+      const signInAgain = () => Response.json({ error: "invalid_grant", error_description: "Sign in to Nestling again" }, { status: 400 });
+      if (isScopedKey(apiToken)) {
+        // A revoked scoped key fails here at once
+        const check = await checkScopedKey(apiToken, env, ctx);
+        if (!check.ok) return check.temporary ? retryLater() : signInAgain();
+      } else {
+        // The API token stops working when the user creates a new one; make them reconnect then.
+        try {
+          await signInLimited(apiToken, clientIp, verifyTokenFresh);
+        } catch (e) {
+          return isTemporary(e) ? retryLater() : signInAgain();
         }
-        return Response.json({ error: "invalid_grant", error_description: "Sign in to Nestling again" }, { status: 400 });
       }
       return Response.json(await issueTokens(apiToken, `${issuer}/mcp`, env.OAUTH_SECRET), { headers: { "Cache-Control": "no-store" } });
     }
@@ -796,25 +846,44 @@ async function handleRequest(req: Request, env: Env, ctx?: Context): Promise<Res
         );
       }
 
-      try {
-        client = await signInLimited(token, clientIp, getOrCreateClient);
-      } catch (e) {
-        if (e instanceof TooManySignInsError) {
+      if (isScopedKey(token)) {
+        const check = await checkScopedKey(token, env, ctx);
+        if (!check.ok) {
           return new Response(
-            JSON.stringify({ error: "rate_limited", message: "Too many failed sign-ins. Wait 10 minutes, then try again.", retryAfterSeconds: 600 }),
-            { status: 429, headers: { "Content-Type": "application/json", "Retry-After": "600" } },
+            JSON.stringify({ error: check.temporary ? "Could not check your API key. Try again shortly." : "Invalid or revoked API key." }),
+            {
+              status: check.temporary ? 503 : 401,
+              headers: check.temporary
+                ? { "Content-Type": "application/json", "Retry-After": "30" }
+                : {
+                    "Content-Type": "application/json",
+                    "WWW-Authenticate": `Bearer error="invalid_token", error_description="Invalid or revoked API key", resource_metadata="${resourceMetadataUrl}"`,
+                  },
+            },
           );
         }
-        return new Response(
-          JSON.stringify({ error: "Authentication failed. Check your Nestling API token." }),
-          {
-            status: 401,
-            headers: {
-              "Content-Type": "application/json",
-              "WWW-Authenticate": `Bearer error="invalid_token", error_description="Authentication failed", resource_metadata="${resourceMetadataUrl}"`,
+        client = scopedClient(token, check.record, issuer, env, ctx);
+      } else {
+        try {
+          client = await signInLimited(token, clientIp, getOrCreateClient);
+        } catch (e) {
+          if (e instanceof TooManySignInsError) {
+            return new Response(
+              JSON.stringify({ error: "rate_limited", message: "Too many failed sign-ins. Wait 10 minutes, then try again.", retryAfterSeconds: 600 }),
+              { status: 429, headers: { "Content-Type": "application/json", "Retry-After": "600" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({ error: "Authentication failed. Check your Nestling API token." }),
+            {
+              status: 401,
+              headers: {
+                "Content-Type": "application/json",
+                "WWW-Authenticate": `Bearer error="invalid_token", error_description="Authentication failed", resource_metadata="${resourceMetadataUrl}"`,
+              },
             },
-          },
-        );
+          );
+        }
       }
     }
 

@@ -101,6 +101,12 @@ Configuration is stored at `~/.config/nestling/config.json`.
 - Environment variables (take precedence over config file):
   - `NESTLING_API_TOKEN`
   - `NESTLING_TIMEZONE` (optional)
+  - `NESTLING_API_BASE_URL` (optional, for scoped keys; defaults to `https://mcp.nestling-app.com`)
+
+Both kinds of credential work everywhere:
+
+- **Scoped API keys** start with `nst_live_`. They can read data and add new entries, but cannot edit or delete history or change the account. They go through the Nestling API and can be revoked one at a time.
+- **Older API tokens** keep working as before.
 
 ## Library usage
 

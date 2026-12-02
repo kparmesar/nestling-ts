@@ -129,8 +129,16 @@ export interface CreateDiaryInput {
 // ── Client options ──
 
 export interface NestlingOptions {
-  /** API token from the Nestling app (Settings → Data → API Token) */
+  /**
+   * API key or token from the Nestling app (Settings → Data → API Token).
+   * Scoped keys start with `nst_live_` and go through the Nestling API; older tokens
+   * sign in to the database directly.
+   */
   apiToken: string;
+  /** Base URL of the Nestling API used by scoped keys. Defaults to https://mcp.nestling-app.com */
+  apiBaseUrl?: string;
+  /** Fetch used for Nestling API calls (scoped keys only). Defaults to the global fetch. */
+  fetch?: (input: string, init?: RequestInit) => Promise<Response>;
 }
 
 // ── Error types ──

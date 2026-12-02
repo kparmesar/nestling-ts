@@ -22,7 +22,8 @@ if (!isValidTimeZone(NESTLING_TIMEZONE)) {
   console.error(`Unknown NESTLING_TIMEZONE: ${NESTLING_TIMEZONE}. Use an IANA name such as Europe/London.`);
 }
 
-const client = new Nestling({ apiToken: NESTLING_API_TOKEN });
+// Scoped keys (nst_live_…) go through the Nestling API; older tokens sign in directly
+const client = Nestling.fromToken(NESTLING_API_TOKEN, { apiBaseUrl: process.env.NESTLING_API_BASE_URL || undefined });
 
 // ── Start ──
 

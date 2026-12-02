@@ -166,3 +166,60 @@ export function speech(responseEnvelope) {
   const ssml = responseEnvelope.response.outputSpeech?.ssml ?? "";
   return ssml.replace(/^<speak>/, "").replace(/<\/speak>$/, "");
 }
+
+/** A scoped API key in the format the Nestling API hands out. */
+export const SCOPED_KEY = "nst_live_" + "ab12".repeat(12);
+
+/**
+ * Fake Nestling API (the /v1 scoped-key proxy), with the same rules as the real one:
+ * the key must match, babies are limited to memberships, entries are insert-only, and only
+ * a running timer can be changed. `members` lists the baby IDs the key's user belongs to.
+ */
+export function createFakeApi({ babies = [], entries = [], members, key = SCOPED_KEY } = {}) {
+  const db = { babies: [...babies], entries: [...entries] };
+  const memberOf = new Set(members ?? babies.map((b) => b.id));
+  const log = { requests: [] };
+  const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+
+  async function fakeFetch(input, init = {}) {
+    const url = new URL(input);
+    const method = init.method ?? "GET";
+    const body = init.body ? JSON.parse(init.body) : undefined;
+    log.requests.push({ method, path: url.pathname, query: Object.fromEntries(url.searchParams), body, auth: init.headers?.Authorization });
+    if (init.headers?.Authorization !== `Bearer ${key}`) return reply(401, { error: "Invalid or revoked API key" });
+
+    if (method === "GET" && url.pathname === "/v1/babies") {
+      const list = db.babies.filter((b) => memberOf.has(b.id)).sort((a, b) => (a.created_at < b.created_at ? -1 : 1));
+      return reply(200, { babies: list });
+    }
+    if (url.pathname === "/v1/entries") {
+      if (method === "GET") {
+        const q = url.searchParams;
+        if (!memberOf.has(q.get("baby_id"))) return reply(403, { error: "This key cannot access that baby", code: "not_a_member" });
+        const [col, dir] = (q.get("order") ?? "timestamp.asc").split(".");
+        const rows = db.entries
+          .filter((e) => e.baby_id === q.get("baby_id") && (!q.get("type") || e.type === q.get("type")))
+          .sort((a, b) => (a[col] < b[col] ? -1 : a[col] > b[col] ? 1 : 0) * (dir === "desc" ? -1 : 1));
+        return reply(200, { entries: rows.slice(0, Number(q.get("limit") ?? 1000)).map((r) => ({ ...r })) });
+      }
+      if (method === "POST") {
+        if (!memberOf.has(body.baby_id)) return reply(403, { error: "This key cannot access that baby", code: "not_a_member" });
+        if (db.entries.some((e) => e.id === body.id)) return reply(409, { error: "An entry with this id already exists", code: "conflict" });
+        const row = { ...body, updated_at: new Date().toISOString() };
+        db.entries.push(row);
+        return reply(201, { entry: row });
+      }
+    }
+    const timer = url.pathname.match(/^\/v1\/active-timers\/(.+)$/);
+    if (timer && method === "PATCH") {
+      const row = db.entries.find((e) => e.id === decodeURIComponent(timer[1]));
+      if (!row || !memberOf.has(row.baby_id)) return reply(404, { error: "Entry not found", code: "not_found" });
+      if (JSON.parse(row.data).isActive !== true) return reply(403, { error: "Only a running timer can be changed.", code: "entry_immutable" });
+      Object.assign(row, body, { updated_at: new Date().toISOString() });
+      return reply(200, { entry: row });
+    }
+    return reply(404, { error: "Not found" });
+  }
+
+  return { fetch: fakeFetch, db, log };
+}

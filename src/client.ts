@@ -29,10 +29,17 @@ import {
 /** Rows per request. Matches Supabase's default row limit, so a short page is the last one. */
 const PAGE_SIZE = 1000;
 
+/** Scoped API keys start with this. Every other token is a legacy email + password token. */
+export const SCOPED_KEY_PREFIX = "nst_live_";
+const DEFAULT_API_BASE_URL = "https://mcp.nestling-app.com";
+
 export class Nestling {
-  private supabase: SupabaseClient;
+  private supabaseClient: SupabaseClient | null = null;
   private userId: string | null = null;
   private authenticated = false;
+  /** True for `nst_live_` keys: every call goes through the Nestling API, never Supabase. */
+  readonly scoped: boolean;
+  private readonly apiBaseUrl: string;
 
   public readonly babies: BabiesDomain;
   public readonly sleep: SleepDomain;
@@ -46,15 +53,66 @@ export class Nestling {
   static readonly SUPABASE_ANON_KEY = "sb_publishable_ff_weK7w5-LCnovg6snqXQ_lG3Je_28";
 
   constructor(private opts: NestlingOptions) {
-    this.supabase = createClient(Nestling.SUPABASE_URL, Nestling.SUPABASE_ANON_KEY, {
-      auth: { autoRefreshToken: true, persistSession: false },
-    });
+    this.scoped = opts.apiToken.startsWith(SCOPED_KEY_PREFIX);
+    this.apiBaseUrl = (opts.apiBaseUrl ?? DEFAULT_API_BASE_URL).replace(/\/+$/, "");
 
     this.babies = new BabiesDomain(this);
     this.sleep = new SleepDomain(this);
     this.feed = new FeedDomain(this);
     this.nappies = new NappyDomain(this);
     this.diary = new DiaryDomain(this);
+  }
+
+  /** A client for an API key (`nst_live_…`) or a legacy API token. */
+  static fromToken(token: string, opts: Omit<NestlingOptions, "apiToken"> = {}): Nestling {
+    return new Nestling({ ...opts, apiToken: token });
+  }
+
+  /** The Supabase client, made on first use so scoped keys never create one. */
+  private get supabase(): SupabaseClient {
+    this.supabaseClient ??= createClient(Nestling.SUPABASE_URL, Nestling.SUPABASE_ANON_KEY, {
+      auth: { autoRefreshToken: true, persistSession: false },
+    });
+    return this.supabaseClient;
+  }
+
+  /**
+   * Call the Nestling API with a scoped key. Returns the parsed JSON body.
+   * `babyId` names the baby a request is about, so a refusal reads as "baby not found".
+   */
+  async request<T>(method: "GET" | "POST", path: string, body?: unknown, babyId?: string): Promise<T> {
+    const doFetch = this.opts.fetch ?? ((input: string, init?: RequestInit) => fetch(input, init));
+    let res: Response;
+    try {
+      res = await doFetch(`${this.apiBaseUrl}${path}`, {
+        method,
+        headers: {
+          Authorization: `Bearer ${this.opts.apiToken}`,
+          Accept: "application/json",
+          ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    } catch {
+      throw new NestlingError("Could not reach Nestling", "network", true, "Check your connection and retry the request.");
+    }
+    let parsed: unknown = null;
+    try {
+      parsed = await res.json();
+    } catch {
+      // Handled below by status
+    }
+    if (res.ok) return parsed as T;
+
+    const { error, code } = (parsed && typeof parsed === "object" ? parsed : {}) as { error?: unknown; code?: unknown };
+    const message = typeof error === "string" ? error : `Nestling API returned ${res.status}`;
+    if (res.status === 401) throw new AuthenticationError(message);
+    if (res.status === 403 && code === "not_a_member" && babyId) throw new BabyNotFoundError(babyId);
+    if (res.status === 403) throw new NestlingError(message, "permission", false, "This API key cannot do that. Create a new key in the Nestling app if needed.");
+    if (res.status === 429) throw new NestlingError(message, "rate_limited", true, "Wait a minute, then retry the request.");
+    if (res.status === 409) throw new NestlingError(message, "conflict", false, "Refresh and try again.");
+    if (res.status >= 400 && res.status < 500) throw new NestlingError(message, "validation", false, "Check the request and try again.");
+    throw new NestlingError(message, "api", true, "Retry the request.");
   }
 
   /** Decode a base64-encoded API token into email + password */
@@ -78,6 +136,13 @@ export class Nestling {
 
   /** Authenticate using the API token and return the user ID */
   async signIn(): Promise<string> {
+    if (this.scoped) {
+      // Checks the key; there is no session to start
+      const { user } = await this.request<{ user: { id: string; email: string } }>("GET", "/v1/me");
+      this.userId = user.id;
+      this.authenticated = true;
+      return this.userId;
+    }
     const { email, password } = Nestling.decodeApiToken(this.opts.apiToken);
     const { data, error } = await this.supabase.auth.signInWithPassword({
       email,
@@ -100,13 +165,20 @@ export class Nestling {
     return this.signIn();
   }
 
-  /** Get the underlying Supabase client (RLS-scoped to the signed-in user) */
+  /** Get the underlying Supabase client (RLS-scoped to the signed-in user). Not available for scoped keys. */
   getClient(): SupabaseClient {
+    if (this.scoped) {
+      throw new NestlingError("Scoped API keys do not connect to the database directly", "configuration", false, "Use the client's babies and entries methods instead.");
+    }
     return this.supabase;
   }
 
   /** Get current user email */
   async getUser(): Promise<{ id: string; email: string }> {
+    if (this.scoped) {
+      const { user } = await this.request<{ user: { id: string; email: string } }>("GET", "/v1/me");
+      return { id: user.id, email: user.email ?? "" };
+    }
     await this.ensureAuth();
     const { data } = await this.supabase.auth.getUser();
     if (!data.user) throw new AuthenticationError("No active session");
@@ -118,7 +190,8 @@ export class Nestling {
    * signs out every device by default, so the scope must stay "local" to keep the app signed in.
    */
   async close(): Promise<void> {
-    await this.supabase.auth.signOut({ scope: "local" });
+    // Scoped keys have no session, and an unused Supabase client has nothing to end
+    if (!this.scoped && this.supabaseClient) await this.supabaseClient.auth.signOut({ scope: "local" });
     this.authenticated = false;
     this.userId = null;
   }
@@ -131,6 +204,10 @@ class BabiesDomain {
 
   /** List all babies the user has access to */
   async list(): Promise<Baby[]> {
+    if (this.client.scoped) {
+      const { babies } = await this.client.request<{ babies: Record<string, unknown>[] }>("GET", "/v1/babies");
+      return (babies ?? []).map(mapBaby);
+    }
     await this.client.ensureAuth();
     const { data, error } = await this.client
       .getClient()
@@ -144,6 +221,11 @@ class BabiesDomain {
 
   /** Get a single baby by ID */
   async get(babyId: string): Promise<Baby> {
+    if (this.client.scoped) {
+      const baby = (await this.list()).find((b) => b.id.toLowerCase() === babyId.toLowerCase());
+      if (!baby) throw new BabyNotFoundError(babyId);
+      return baby;
+    }
     await this.client.ensureAuth();
     const { data, error } = await this.client
       .getClient()
@@ -170,7 +252,7 @@ class EntriesDomain<T> {
   /** List entries for a baby within a date range */
   async list(babyId: string, range: DateRange): Promise<T[]> {
     validateDateRange(range);
-    await this.client.ensureAuth();
+    if (!this.client.scoped) await this.client.ensureAuth();
 
     return (await this.fetchEntries(babyId, range))
       .map((raw) => {
@@ -190,6 +272,22 @@ class EntriesDomain<T> {
     // Keyed by id: an entry added between requests can shift a row onto the next page as well
     const rows = new Map<string, RawEntry>();
     for (let offset = 0; ; offset += PAGE_SIZE) {
+      if (this.client.scoped) {
+        const query = new URLSearchParams({
+          baby_id: babyId,
+          type: this.entryType,
+          from: range.start.toISOString(),
+          to: range.end.toISOString(),
+          order: "timestamp.asc",
+          limit: String(PAGE_SIZE),
+          offset: String(offset),
+        });
+        const { entries } = await this.client.request<{ entries: RawEntry[] }>("GET", `/v1/entries?${query}`, undefined, babyId);
+        const page = entries ?? [];
+        for (const row of page) rows.set(row.id, row);
+        if (page.length < PAGE_SIZE) return [...rows.values()];
+        continue;
+      }
       const { data, error } = await this.client
         .getClient()
         .from("entries")
@@ -217,6 +315,19 @@ class EntriesDomain<T> {
     timestamp: string,
     bounds?: { startAt?: string; endAt?: string },
   ): Promise<string> {
+    if (this.client.scoped) {
+      // Insert only: the API refuses an id that already exists
+      await this.client.request("POST", "/v1/entries", {
+        id: entryId,
+        baby_id: babyId,
+        type: this.entryType,
+        data,
+        start_at: bounds?.startAt ?? null,
+        end_at: bounds?.endAt ?? null,
+        timestamp,
+      }, babyId);
+      return entryId;
+    }
     await this.client.ensureAuth();
     const now = new Date().toISOString();
     const { error } = await this.client

@@ -107,11 +107,14 @@ function getConfig(): Config {
   process.exit(1);
 }
 
+/** A client for a saved API key (`nst_live_…`) or legacy API token. */
+function clientFor(apiToken: string): Nestling {
+  return Nestling.fromToken(apiToken, { apiBaseUrl: process.env.NESTLING_API_BASE_URL || undefined });
+}
+
 async function getClient(): Promise<Nestling> {
   const config = getConfig();
-  const client = new Nestling({
-    apiToken: config.apiToken,
-  });
+  const client = clientFor(config.apiToken);
   await client.signIn();
   return client;
 }
@@ -171,16 +174,16 @@ function normalizeChoice<T extends readonly string[]>(
 
 async function cmdLogin(): Promise<void> {
   console.log("Nestling CLI Login");
-  console.log("Enter your API token from the Nestling app.\n");
+  console.log("Enter your API key or token from the Nestling app.\n");
 
-  const refreshToken = await askHiddenLine(
-    "API Token (from Nestling app → Settings → Data → API Token): ",
+  const apiToken = await askHiddenLine(
+    "API key (from Nestling app → Settings → Data → API Token): ",
   );
   const timezone = await askLine("Timezone (e.g. Europe/London, leave blank for UTC): ");
   if (timezone) checkTimeZone(timezone);
 
   // Verify credentials
-  const client = new Nestling({ apiToken: refreshToken });
+  const client = clientFor(apiToken);
   try {
     await client.signIn();
     const user = await client.getUser();
@@ -188,11 +191,11 @@ async function cmdLogin(): Promise<void> {
     await client.close();
 
     saveConfig({
-      apiToken: refreshToken,
+      apiToken,
       timezone: timezone || undefined,
     });
 
-    console.log(`\n✓ Authenticated as ${user.email}! Found ${babies.length} child(ren).`);
+    console.log(`\n✓ Authenticated as ${user.email || "your account"}! Found ${babies.length} child(ren).`);
     console.log(`  Config saved to ${configFile()}`);
   } catch (err) {
     console.error(

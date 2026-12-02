@@ -6,7 +6,7 @@ Parameters:
   NestlingApiToken:
     Type: String
     NoEcho: true
-    Description: API token from the Nestling app (Settings → Data → API Token)
+    Description: API key (nst_live_...) or API token from the Nestling app (Settings → Data → API Token)
   Timezone:
     Type: String
     Default: Europe/London
