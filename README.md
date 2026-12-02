@@ -63,10 +63,21 @@ nestling diary history --days 7
 nestling diary log --at "today 3pm" --text "First time clapping!" --tags milestone,funny
 
 # Multiple babies
-nestling --baby "Eloise" sleep history
+nestling sleep history --baby "Eloise"
+
+# Another time zone, for this command only
+nestling feed log --at "7am" --type Bottle --amount 150 --tz America/New_York
 ```
 
-All `history` commands support `--json` for machine-readable output. The `--baby` flag selects a specific child by name or ID (defaults to the first baby).
+All `history` commands support `--json` for machine-readable output.
+
+Global options can go before or after the command, so `nestling --baby Eloise sleep history` and `nestling sleep history --baby Eloise` do the same thing:
+
+| Option | Effect |
+| --- | --- |
+| `--baby <name or id>` | Use this child (defaults to the first baby) |
+| `--tz <zone>` | Use this IANA time zone for this command, for example `Europe/London` |
+| `--json` | Print `history` results as JSON |
 
 ### Time formats
 
@@ -80,7 +91,7 @@ All time arguments accept flexible, human-friendly formats:
 | Time only (today) | `3pm`, `3:30pm`, `15:30` |
 | Relative | `now`, `5 minutes ago`, `2 hours ago`, `30m ago` |
 
-Times are resolved using your configured timezone (`NESTLING_TIMEZONE` env var or `timezone` in `~/.config/nestling/config.json`).
+Times are read in the first time zone found in this order: the `--tz` option, the `NESTLING_TIMEZONE` environment variable, then `timezone` in `~/.config/nestling/config.json`. An unknown zone name stops the command with an error.
 
 ### Authentication
 
@@ -157,7 +168,7 @@ When adding new tools or direct Supabase writers, follow the root README's canon
 The server supports two transport modes:
 
 - **stdio** (default) — for local use with Claude Desktop, Claude Code, Cursor, etc.
-- **HTTP** (`--http`) — remote Streamable HTTP transport for Claude.ai web projects, ChatGPT custom connectors, or any MCP-compatible client over the network.
+- **HTTP** (`--http`) — Streamable HTTP transport for MCP clients that connect by URL. It listens on this computer only unless you change it (see [HTTP mode](#http-mode)).
 
 ### Claude Desktop / Claude Code (stdio)
 
@@ -181,9 +192,13 @@ Point at the source checkout:
 
 > **Note:** the command must be `bun`/`bunx` — not `node`/`npx`. The package is published as raw TypeScript, which Bun executes directly.
 
-### Claude.ai web / remote MCP (HTTP mode)
+### Claude.ai web and ChatGPT
 
-Run the MCP server in HTTP mode for remote access:
+You do not need to run a server for these. Add the hosted Nestling server, `https://mcp.nestling-app.com/mcp`, as a connector and sign in with your Nestling account. The [Claude plugin](claude-plugin/) uses the same server.
+
+### HTTP mode
+
+HTTP mode serves the same tools over Streamable HTTP, for MCP clients that connect by URL:
 
 ```bash
 export NESTLING_API_TOKEN="your-token"
@@ -192,37 +207,43 @@ bun run nestling-mcp -- --http
 # Nestling MCP server (HTTP) listening on http://localhost:8787/mcp
 ```
 
-Set a custom port with `PORT=3000 bun run nestling-mcp -- --http`.
+The server uses your API token, so anyone who can send requests to `/mcp` can read your baby's data and add entries. By default, only this computer can connect.
 
-In Claude.ai, add a remote MCP server connection pointing to your endpoint (e.g. via a tunnel like ngrok, Cloudflare Tunnel, or a VPS):
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `PORT` | `8787` | Port to listen on |
+| `HOST` | `127.0.0.1` | Address to listen on. The default accepts connections from this computer only. |
+| `MCP_AUTH_TOKEN` | not set | When set, every `/mcp` request must send `Authorization: Bearer <MCP_AUTH_TOKEN>`. Other requests get `401 Unauthorized`. |
+| `MCP_ALLOWED_HOSTS` | not set | Comma-separated host names, such as `abc123.ngrok.app`, that the server accepts in addition to `localhost` and `127.0.0.1` |
 
-```
-URL: https://your-tunnel.ngrok.io/mcp
-```
+On the default address, the server also checks the `Host` and `Origin` headers of each request. This stops a website that you open in your browser from sending requests to your local server (DNS rebinding). A request from any other host name gets `403 Host not allowed`. `GET /health` does not need a token.
 
-### ChatGPT custom connector
+#### Using a tunnel (ngrok, Cloudflare Tunnel)
 
-ChatGPT supports MCP tool servers as custom connectors in GPT Builder. Run the HTTP server and expose it via a public URL, then add it as an "Action" in your custom GPT:
-
-1. Run `bun run nestling-mcp -- --http` on a server or use a tunnel.
-2. In ChatGPT GPT Builder → Actions → "Add action".
-3. Set the server URL to your public `/mcp` endpoint.
-4. ChatGPT will discover tools automatically via the MCP protocol.
-
-> **Tip:** For production use, put the HTTP server behind HTTPS (required by ChatGPT). Cloudflare Tunnel or ngrok provide this for free.
-
-### Deploy to a server
+A tunnel connects to the server on `127.0.0.1` but sends its own host name. Add that name to `MCP_ALLOWED_HOSTS`, and set `MCP_AUTH_TOKEN`, because the tunnel makes `/mcp` public:
 
 ```bash
-# Clone and install
-git clone https://github.com/ADevBelorth/nestling-ts.git
-cd nestling-ts && bun install
-
-# Run in HTTP mode
-NESTLING_API_TOKEN="..." NESTLING_TIMEZONE="Europe/London" PORT=8787 bun run nestling-mcp -- --http
+export MCP_AUTH_TOKEN="$(openssl rand -hex 32)"
+export MCP_ALLOWED_HOSTS="abc123.ngrok.app"
+bun run nestling-mcp -- --http
+ngrok http 8787
 ```
 
-For persistent deployments, use a process manager like `pm2` or a Docker container.
+Your MCP client must then send the header `Authorization: Bearer <MCP_AUTH_TOKEN>`.
+
+#### Listening on another address
+
+To accept connections from other computers (for example on a server or in Docker), set `HOST=0.0.0.0` **and** `MCP_AUTH_TOKEN`:
+
+```bash
+HOST=0.0.0.0 MCP_AUTH_TOKEN="$(openssl rand -hex 32)" \
+  NESTLING_API_TOKEN="..." NESTLING_TIMEZONE="Europe/London" \
+  bun run nestling-mcp -- --http
+```
+
+Put the server behind HTTPS, for example with a reverse proxy or Cloudflare Tunnel, so the token is never sent in clear text. For a long-running deployment, use a process manager such as `pm2` or a Docker container.
+
+> **Warning:** Never make `/mcp` public without `MCP_AUTH_TOKEN`. If `HOST` is not a loopback address and `MCP_AUTH_TOKEN` is not set, the server prints a warning at start, but it still starts.
 
 ### Tools
 
@@ -269,7 +290,7 @@ Read tools return data; write tools create new entries (no update or delete).
 - **Create-only writes** — the API can add new entries but cannot update or delete existing ones.
 - **User-scoped** — authenticates as a regular Nestling user via Supabase Auth. Row Level Security ensures you can only access your own babies and data (plus any shared with you).
 - **No service keys** — uses the Supabase **anon** key, not a service role key. The anon key is safe to distribute; it only enables RLS-protected access.
-- **Local only** — the MCP server runs on your machine. Credentials never leave your device.
+- **Local only** — the MCP server runs on your machine and, in HTTP mode, accepts connections from this computer only unless you set `HOST` or `MCP_ALLOWED_HOSTS`. Set `MCP_AUTH_TOKEN` whenever `/mcp` can be reached from outside this computer (see [HTTP mode](#http-mode)). Credentials never leave your device.
 - **Short-lived sessions** — Supabase JWTs expire after 1 hour and are auto-refreshed. Your long-lived API token is only used to bootstrap the session.
 
 ## Getting your API token
@@ -321,6 +342,8 @@ bun test               # run the test suite
 bun run lint           # tsc --noEmit
 bun run nestling       # run the CLI (e.g. bun run nestling -- babies)
 bun run mcp            # start the MCP server locally
+bun run build:ui       # rebuild src/mcp/ui.generated.ts after you change src/ui
+bun run preview:ui     # preview the plugin UI at http://localhost:5174
 ```
 
 ## Voice assistants

@@ -2,27 +2,33 @@
  * Nestling plugin UI: the day view (inline card and sidebar app) and the
  * quick-log panel. Framework-free; bundled into the worker by scripts/build-ui.ts.
  */
-import { App, applyDocumentTheme, applyHostFonts, applyHostStyleVariables, type McpUiHostContext } from "@modelcontextprotocol/ext-apps";
+import { App, applyDocumentTheme, applyHostFonts, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import { OpenAIExtensions } from "@openai/mcp-extensions/app";
 import type { DaySummary, TimelineItem } from "../daySummary.js";
 
 type View = "day" | "log";
 type FormKind = "feed" | "sleep" | "nappy";
+/** What the user has typed into the open form, by field name. */
+type FormDraft = Record<string, string>;
 
 const view: View = document.documentElement.dataset.view === "log" ? "log" : "day";
 const root = document.getElementById("root")!;
 
 const app = new App({ name: "nestling", version: "1.0.0" });
 new OpenAIExtensions(app);
+// Derived from App so the build does not depend on how the package re-exports its types.
+type HostContext = NonNullable<ReturnType<typeof app.getHostContext>>;
 
 const state: {
   summary: DaySummary | null;
   loading: boolean;
   problem: { title: string; body: string; signIn?: boolean } | null;
   form: FormKind | null;
+  /** Kept outside the DOM so a re-render never wipes what the user typed. */
+  formDraft: FormDraft | null;
   saving: boolean;
   toast: { text: string; error?: boolean } | null;
-} = { summary: null, loading: true, problem: null, form: null, saving: false, toast: null };
+} = { summary: null, loading: true, problem: null, form: null, formDraft: null, saving: false, toast: null };
 
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -66,8 +72,10 @@ function dayLabel(s: DaySummary): string {
 }
 
 function duration(minutes: number): string {
-  const h = Math.floor(minutes / 60);
-  const m = Math.round(minutes % 60);
+  // Round first, so 59.6 minutes reads "1h" and not "60m"
+  const total = Math.round(minutes);
+  const h = Math.floor(total / 60);
+  const m = total % 60;
   if (h === 0) return `${m}m`;
   return m === 0 ? `${h}h` : `${h}h ${m}m`;
 }
@@ -102,6 +110,8 @@ function readResult(result: { isError?: boolean; structuredContent?: Record<stri
 
 async function load(args: { babyId?: string; date?: string } = {}) {
   state.loading = true;
+  // A form opened on one day must not stay open on another
+  closeForm();
   render();
   try {
     const result = await app.callServerTool({ name: "open_dashboard", arguments: { ...args, timezone: zone() } });
@@ -159,6 +169,30 @@ function shareWithModel(justLogged?: string) {
 
 // ── Logging ──
 
+function openForm(kind: FormKind | null) {
+  state.form = kind;
+  state.formDraft = null;
+}
+
+function closeForm() {
+  openForm(null);
+}
+
+/** Every named field's current value, including the hidden inputs behind segmented buttons. */
+function readDraft(form: HTMLFormElement): FormDraft {
+  const draft: FormDraft = {};
+  for (const el of Array.from(form.elements)) {
+    const field = el as HTMLInputElement;
+    if (field.name) draft[field.name] = field.value;
+  }
+  return draft;
+}
+
+/** Merged, so switching feed type and back keeps the amount the user typed. */
+function saveDraft(form: HTMLFormElement | null | undefined) {
+  if (form) state.formDraft = { ...state.formDraft, ...readDraft(form) };
+}
+
 async function submit(kind: FormKind, form: HTMLFormElement) {
   const s = state.summary;
   if (!s || state.saving) return;
@@ -173,16 +207,18 @@ async function submit(kind: FormKind, form: HTMLFormElement) {
     const type = text("type");
     const amount = Number(text("amountMl"));
     const minutes = Number(text("minutes"));
+    const hasAmount = (type === "Bottle" || type === "Expressing") && amount > 0;
+    const hasTiming = type === "Breastfeeding" || type === "Expressing";
     name = "create_feed";
     args = {
       timestamp: text("at"),
       type,
-      amountMl: type === "Bottle" && amount > 0 ? amount : undefined,
-      durationSeconds: type === "Breastfeeding" && minutes > 0 ? Math.round(minutes * 60) : undefined,
-      side: type === "Breastfeeding" && text("side") ? text("side") : undefined,
+      amountMl: hasAmount ? amount : undefined,
+      durationSeconds: hasTiming && minutes > 0 ? Math.round(minutes * 60) : undefined,
+      side: hasTiming && text("side") ? text("side") : undefined,
       notes,
     };
-    done = type === "Bottle" && amount > 0 ? `Bottle logged: ${amount} ml` : "Feed logged";
+    done = !hasAmount ? "Feed logged" : type === "Bottle" ? `Bottle logged: ${amount} ml` : `Expressing logged: ${amount} ml`;
   } else if (kind === "sleep") {
     if (text("end") <= text("start")) {
       flash("The sleep must end after it starts.", true);
@@ -203,7 +239,7 @@ async function submit(kind: FormKind, form: HTMLFormElement) {
   try {
     // Form times are wall-clock times in the summary's zone; the server resolves them.
     readResult(await app.callServerTool({ name, arguments: { babyId: s.baby.id, timezone: s.timezone, ...args } }));
-    state.form = null;
+    closeForm();
     flash(done);
     const refreshed = readResult(await app.callServerTool({ name: "open_dashboard", arguments: { babyId: s.baby.id, date: s.isToday ? undefined : s.date, timezone: s.timezone } }));
     showSummary(refreshed as unknown as DaySummary, done);
@@ -223,11 +259,13 @@ function segmented(name: string, options: [string, string][], selected: string, 
     h("button", {
       type: "button",
       class: "btn",
+      "data-key": `${name}:${value}`,
       "aria-pressed": String(value === selected),
       onclick: (e: Event) => {
         input.value = value;
         for (const b of buttons) b.setAttribute("aria-pressed", String(b === e.currentTarget));
         onPick?.(value);
+        saveDraft(input.form);
       },
     }, label),
   );
@@ -240,12 +278,21 @@ function field(label: string, control: HTMLElement) {
   return h("div", { class: "field" }, h("label", { class: "form-label text-small", for: id }, label), control);
 }
 
+/** The draft's value for a field, or the fallback when the user has not touched it. */
+function drafted(name: string, fallback = ""): string {
+  return state.formDraft?.[name] ?? fallback;
+}
+
 function timeInput(name: string, value: Date) {
-  return h("input", { class: "form-control", type: "datetime-local", name, value: localInput(value), max: localInput(new Date()), required: true });
+  return h("input", { class: "form-control", type: "datetime-local", name, value: drafted(name, localInput(value)), max: localInput(new Date()), required: true });
+}
+
+function numberInput(name: string, props: Record<string, unknown>) {
+  return h("input", { class: "form-control", type: "number", name, value: drafted(name), inputmode: "numeric", ...props });
 }
 
 function notesInput() {
-  return field("Notes (optional)", h("input", { class: "form-control", name: "notes", maxlength: 500, autocomplete: "off" }));
+  return field("Notes (optional)", h("input", { class: "form-control", name: "notes", value: drafted("notes"), maxlength: 500, autocomplete: "off" }));
 }
 
 function renderForm(kind: FormKind) {
@@ -256,17 +303,18 @@ function renderForm(kind: FormKind) {
     const extra = h("div", { class: "fields" });
     const showExtra = (type: string) => {
       extra.replaceChildren();
-      if (type === "Bottle") extra.append(field("Amount (ml)", h("input", { class: "form-control", type: "number", name: "amountMl", min: 0, max: 5000, step: 5, inputmode: "numeric" })));
-      if (type === "Breastfeeding") {
+      if (type === "Bottle" || type === "Expressing") extra.append(field("Amount (ml)", numberInput("amountMl", { min: 0, max: 5000, step: 5 })));
+      if (type === "Breastfeeding" || type === "Expressing") {
         extra.append(
-          field("Minutes", h("input", { class: "form-control", type: "number", name: "minutes", min: 0, max: 360, inputmode: "numeric" })),
-          h("div", { class: "field" }, h("span", { class: "form-label text-small" }, "Side"), segmented("side", [["Left", "Left"], ["Right", "Right"], ["Both", "Both"]], "")),
+          field("Minutes", numberInput("minutes", { min: 0, max: 360 })),
+          h("div", { class: "field" }, h("span", { class: "form-label text-small" }, "Side"), segmented("side", [["Left", "Left"], ["Right", "Right"], ["Both", "Both"]], drafted("side"))),
         );
       }
     };
-    showExtra("Bottle");
+    const type = drafted("type", "Bottle");
+    showExtra(type);
     body.push(
-      segmented("type", [["Bottle", "Bottle"], ["Breastfeeding", "Breast"], ["Solids", "Solids"]], "Bottle", showExtra),
+      segmented("type", [["Bottle", "Bottle"], ["Breastfeeding", "Breast"], ["Expressing", "Expressing"], ["Solids", "Solids"]], type, showExtra),
       h("div", { class: "fields" }, field("When", timeInput("at", now))),
       extra,
     );
@@ -276,12 +324,15 @@ function renderForm(kind: FormKind) {
       h("div", { class: "fields" }, field("Fell asleep", timeInput("start", new Date(now.getTime() - 60 * 60000))), field("Woke up", timeInput("end", now))),
     );
   } else {
-    body.push(segmented("type", [["Wet", "Wet"], ["Dirty", "Dirty"], ["Both", "Both"]], "Wet"), h("div", { class: "fields" }, field("When", timeInput("at", now))));
+    body.push(segmented("type", [["Wet", "Wet"], ["Dirty", "Dirty"], ["Both", "Both"]], drafted("type", "Wet")), h("div", { class: "fields" }, field("When", timeInput("at", now))));
   }
 
   const titles: Record<FormKind, string> = { feed: "Log a feed", sleep: "Log a sleep", nappy: "Log a nappy" };
-  return h("form", {
+  const keep = (e: Event) => saveDraft(e.currentTarget as HTMLFormElement);
+  const form = h("form", {
     class: "card",
+    oninput: keep,
+    onchange: keep,
     onsubmit: (e: Event) => {
       e.preventDefault();
       void submit(kind, e.currentTarget as HTMLFormElement);
@@ -292,9 +343,12 @@ function renderForm(kind: FormKind) {
     notesInput(),
     h("div", { class: "row" },
       h("button", { type: "submit", class: "btn btn-primary", disabled: state.saving }, state.saving ? "Saving…" : "Save"),
-      h("button", { type: "button", class: "btn btn-ghost", onclick: () => { state.form = null; render(); } }, "Cancel"),
+      h("button", { type: "button", class: "btn btn-ghost", onclick: () => { closeForm(); render(); } }, "Cancel"),
     ),
   );
+  // Fix the opening defaults (such as "now"), so later renders show the same times
+  if (!state.formDraft) saveDraft(form);
+  return form;
 }
 
 function renderHeader(s: DaySummary) {
@@ -340,7 +394,7 @@ function renderStats(s: DaySummary) {
 
 function renderActions() {
   const pick = (kind: FormKind) => () => {
-    state.form = state.form === kind ? null : kind;
+    openForm(state.form === kind ? null : kind);
     render();
     document.querySelector<HTMLElement>("form .btn[aria-pressed='true'], form input")?.focus();
   };
@@ -373,7 +427,44 @@ function renderTimeline(s: DaySummary, limit?: number) {
   );
 }
 
+/** Which form control has focus, so a re-render can give it back. */
+function focusedField(): { key: string; start: number | null; end: number | null } | null {
+  const el = document.activeElement as (HTMLInputElement & { form?: HTMLFormElement | null }) | null;
+  if (!el?.form || !root.contains(el)) return null;
+  const key = el.name ? `[name="${CSS.escape(el.name)}"]:not([type="hidden"])` : el.dataset.key ? `[data-key="${CSS.escape(el.dataset.key)}"]` : null;
+  if (!key) return null;
+  let start: number | null = null;
+  let end: number | null = null;
+  try {
+    start = el.selectionStart;
+    end = el.selectionEnd;
+  } catch {
+    // Some input types (number, datetime-local) have no text selection
+  }
+  return { key, start, end };
+}
+
+function restoreFocus(focus: ReturnType<typeof focusedField>) {
+  if (!focus) return;
+  const el = root.querySelector<HTMLInputElement>(`form ${focus.key}`);
+  if (!el) return;
+  el.focus();
+  if (focus.start != null && focus.end != null) {
+    try {
+      el.setSelectionRange(focus.start, focus.end);
+    } catch {
+      // Not a text input
+    }
+  }
+}
+
 function render() {
+  const focus = focusedField();
+  paint();
+  restoreFocus(focus);
+}
+
+function paint() {
   const mode = app.getHostContext()?.displayMode ?? "inline";
   document.documentElement.dataset.mode = mode;
   const s = state.summary;
@@ -414,7 +505,7 @@ function render() {
 
 // ── Host wiring ──
 
-function applyHost(ctx: Partial<McpUiHostContext> | undefined) {
+function applyHost(ctx: Partial<HostContext> | undefined) {
   if (!ctx) return;
   if (ctx.theme) applyDocumentTheme(ctx.theme);
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
