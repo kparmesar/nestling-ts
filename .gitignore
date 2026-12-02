@@ -6,3 +6,5 @@ dist-worker/
 .wrangler/
 alexa/build/
 .aws-sam/
+
+supabase/.temp/
